@@ -116,6 +116,7 @@ public class RearMediaShadeController {
         public final String packageName;
         public final String title;
         public final String artist;
+        public final String album;
         public final String appName;
         public final Bitmap albumArt;
         public final Bitmap appIcon;
@@ -141,9 +142,30 @@ public class RearMediaShadeController {
                 long positionUpdateElapsedMs,
                 long supportedActions,
                 int accentColor) {
+            this(packageName, title, artist, "", appName, albumArt, appIcon,
+                    isPlaying, positionMs, durationMs, playbackSpeed,
+                    positionUpdateElapsedMs, supportedActions, accentColor);
+        }
+
+        public MediaState(
+                String packageName,
+                String title,
+                String artist,
+                String album,
+                String appName,
+                Bitmap albumArt,
+                Bitmap appIcon,
+                boolean isPlaying,
+                long positionMs,
+                long durationMs,
+                float playbackSpeed,
+                long positionUpdateElapsedMs,
+                long supportedActions,
+                int accentColor) {
             this.packageName = packageName != null ? packageName : "";
             this.title = (title != null && !title.trim().isEmpty()) ? title : "Unknown";
             this.artist = artist != null ? artist : "";
+            this.album = album != null ? album : "";
             this.appName = (appName != null && !appName.trim().isEmpty()) ? appName : "Media";
             this.albumArt = albumArt;
             this.appIcon = appIcon;

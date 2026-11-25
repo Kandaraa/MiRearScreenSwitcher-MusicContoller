@@ -91,4 +91,9 @@ dependencies {
     implementation("dev.rikka.shizuku:provider:13.1.5")
     // Conscrypt (Apache-2.0) for public TLS 1.3 RFC 5705 exportKeyingMaterial on Android 11-17
     implementation("org.conscrypt:conscrypt-android:2.5.3")
+
+    // Host JVM unit tests only (never packaged into the APK)
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+    testImplementation("net.sf.kxml:kxml2:2.3.0")
 }
