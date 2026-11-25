@@ -311,6 +311,7 @@ public final class TrackIdentityResolver {
             conn.setInstanceFollowRedirects(true);
             conn.setRequestProperty("User-Agent", USER_AGENT);
             conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Accept-Charset", StandardCharsets.UTF_8.name());
 
             if (conn.getResponseCode() != 200) {
                 return null;
@@ -341,7 +342,7 @@ public final class TrackIdentityResolver {
     private static String urlEncode(String s) {
         if (s == null) return "";
         try {
-            return URLEncoder.encode(s, "UTF-8");
+            return URLEncoder.encode(s, StandardCharsets.UTF_8.name());
         } catch (Throwable ignored) {
             return s;
         }

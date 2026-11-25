@@ -651,4 +651,103 @@ public class LyricsFormatParserTest {
         assertEquals(SyncedLyrics.SourceProvider.LRC_RED, stageAWinner.source);
         assertEquals(SyncedLyrics.SyncLevel.WORD, stageAWinner.syncLevel);
     }
+
+    // -------------------------------------------------------------------------
+    // 10. Pre-Commit-3 Patch: Placeholder Artist, Reversed Remix & UTF-8 Round-Trip
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testPlaceholderUnknownArtistNormalizedToEmpty() {
+        String[] placeholders = new String[]{
+                "Unknown", "unknown", "Unknown Artist", "<unknown>", "Various Artists", "N/A", "none", ""
+        };
+        for (int i = 0; i < placeholders.length; i++) {
+            assertTrue("Expected placeholder: " + placeholders[i],
+                    LyricsTrackSanitizer.isPlaceholderArtist(placeholders[i]));
+            LyricsTrackSanitizer.SanitizedTrack track = LyricsTrackSanitizer.sanitize(
+                    "Bohemian Rhapsody [Official Video]", placeholders[i], "<unknown>");
+            assertEquals("Bohemian Rhapsody", track.cleanTitle);
+            assertEquals("", track.cleanArtist);
+            assertEquals("", track.rawAlbum);
+            assertEquals("|bohemian rhapsody", track.trackKey);
+            for (int c = 0; c < track.candidates.size(); c++) {
+                assertEquals("", track.candidates.get(c).cleanArtist);
+                assertFalse("Query must not contain Unknown",
+                        track.candidates.get(c).strictArtist.toLowerCase().contains("unknown"));
+            }
+        }
+    }
+
+    @Test
+    public void testReversedArtistTitleWithFeaturedAndRemixTagsStripped() {
+        LyricsTrackSanitizer.SanitizedTrack reversed = LyricsTrackSanitizer.sanitize(
+                "50 Cent",
+                "In Da Club ft. 2Pac, Eminem, Snoop Dogg, Kendrick Lamar (Keefer Remix)",
+                "");
+
+        assertEquals("50 Cent", reversed.cleanArtist);
+        assertEquals("In Da Club", reversed.cleanTitle);
+        assertEquals("50 cent|in da club", reversed.trackKey);
+
+        boolean foundCleanReversed = false;
+        for (int i = 0; i < reversed.candidates.size(); i++) {
+            LyricsTrackSanitizer.QueryCandidate c = reversed.candidates.get(i);
+            if ("50 Cent".equals(c.cleanArtist) && "In Da Club".equals(c.cleanTitle)) {
+                foundCleanReversed = true;
+            }
+        }
+        assertTrue("Expected clean (artist=50 Cent, title=In Da Club) candidate", foundCleanReversed);
+
+        // Non-reversed order with the same featured + remix clutter yields the exact same canonical trackKey
+        LyricsTrackSanitizer.SanitizedTrack normal = LyricsTrackSanitizer.sanitize(
+                "In Da Club ft. 2Pac, Eminem, Snoop Dogg, Kendrick Lamar (Keefer Remix)",
+                "50 Cent",
+                "");
+        assertEquals("50 Cent", normal.cleanArtist);
+        assertEquals("In Da Club", normal.cleanTitle);
+        assertEquals(reversed.trackKey, normal.trackKey);
+    }
+
+    @Test
+    public void testUtf8DiskCacheAndOffsetStoreRoundTripArabicFrenchCjk() throws Exception {
+        File tmpDir = new File(System.getProperty("java.io.tmpdir"),
+                "mrss_utf8_cache_test_" + System.nanoTime());
+        tmpDir.deleteOnExit();
+        LyricsDiskCache diskCache = new LyricsDiskCache(tmpDir);
+
+        String multiLangLrc = "\uFEFF[00:01.00]نسيني الدنيا\n"
+                + "[00:04.00]C’est la vie, la bohème\n"
+                + "[00:07.00]無敵の笑顔で荒らすメディア\n";
+        SyncedLyrics parsed = LyricsFormatParser.parseLrc(
+                multiLangLrc, 180_000L,
+                "multi|نسيني الدنيا", "نسيني الدنيا", "راغب علامة", "C’est la vie",
+                SyncedLyrics.SourceProvider.LRCLIB);
+        assertNotNull(parsed);
+        assertEquals(3, parsed.lines.size());
+
+        diskCache.put(parsed);
+
+        // Re-instantiate disk cache pointing to same folder so it MUST read raw UTF-8 bytes from disk
+        LyricsDiskCache freshDiskCache = new LyricsDiskCache(tmpDir);
+        SyncedLyrics reloaded = freshDiskCache.get(parsed.trackKey, 180_000L);
+        assertNotNull(reloaded);
+        assertEquals("نسيني الدنيا", reloaded.title);
+        assertEquals("راغب علامة", reloaded.artist);
+        assertEquals("C’est la vie", reloaded.album);
+        assertEquals("نسيني الدنيا", reloaded.lines.get(0).text);
+        assertEquals("C’est la vie, la bohème", reloaded.lines.get(1).text);
+        assertEquals("無敵の笑顔で荒らすメディア", reloaded.lines.get(2).text);
+
+        // Also verify LyricsOffsetStore UTF-8 persistence with Arabic trackKey
+        File offsetFile = new File(tmpDir, "offsets.json");
+        offsetFile.deleteOnExit();
+        LyricsOffsetStore store1 = new LyricsOffsetStore(offsetFile);
+        store1.save("راغب علامة|نسيني الدنيا", "com.google.android.youtube", 210_000L, 4500L, true);
+
+        LyricsOffsetStore store2 = new LyricsOffsetStore(offsetFile);
+        LyricsOffsetStore.OffsetResolution res = store2.resolve(
+                "راغب علامة|نسيني الدنيا", "com.google.android.youtube", 210_000L, reloaded, true);
+        assertEquals(4500L, res.offsetMs);
+        assertTrue(res.isUserCalibrated);
+    }
 }

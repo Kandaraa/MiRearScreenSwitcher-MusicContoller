@@ -22,12 +22,30 @@ public final class AudioEnergyAnalyzer {
     static final long LIVE_SIGNAL_STALE_MS = 1500L;
     private static final float DEFAULT_SYNTHETIC_BPM = 112f;
 
+    interface PermissionChecker {
+        boolean isGranted(Context ctx);
+    }
+
+    interface VisualizerHandle {
+        boolean setEnabled(boolean enabled);
+        void release();
+    }
+
+    interface VisualizerFactory {
+        VisualizerHandle createAndStart(Visualizer.OnDataCaptureListener listener);
+    }
+
     private final FftBeatProcessor fftProcessor = new FftBeatProcessor();
     private final Object liveLock = new Object();
     private final AudioEnergySnapshot currentSnapshot = new AudioEnergySnapshot();
+    private final PermissionChecker permissionChecker;
+    private final VisualizerFactory visualizerFactory;
 
-    private Visualizer visualizer;
+    private VisualizerHandle visualizerHandle;
+    private volatile Context appContext;
+    private volatile boolean started = false;
     private volatile boolean liveAudioEnabled = true;
+    private volatile boolean visualizerActive = false;
 
     // Live FFT targets written on Visualizer callback thread, consumed on UI Choreographer thread
     private float liveTargetBass = 0f;
@@ -69,22 +87,55 @@ public final class AudioEnergyAnalyzer {
         }
     };
 
+    public AudioEnergyAnalyzer() {
+        this(AudioEnergyAnalyzer::checkAndroidRecordAudioPermission,
+                AudioEnergyAnalyzer::createAndroidVisualizerHandle);
+    }
+
+    AudioEnergyAnalyzer(PermissionChecker permissionChecker, VisualizerFactory visualizerFactory) {
+        this.permissionChecker = permissionChecker != null
+                ? permissionChecker
+                : AudioEnergyAnalyzer::checkAndroidRecordAudioPermission;
+        this.visualizerFactory = visualizerFactory != null
+                ? visualizerFactory
+                : AudioEnergyAnalyzer::createAndroidVisualizerHandle;
+    }
+
     public void setLiveAudioEnabled(boolean enabled) {
         this.liveAudioEnabled = enabled;
         if (!enabled) {
-            pause();
+            synchronized (liveLock) {
+                disableVisualizerLocked();
+                clearLiveTargetsLocked();
+            }
+            return;
         }
+        // Dynamically re-evaluate RECORD_AUDIO permission and activate Visualizer immediately if started
+        Context ctx = this.appContext;
+        if (started) {
+            refreshVisualizerState(ctx);
+        } else {
+            hasRecordAudioPermission(ctx);
+        }
+    }
+
+    public void setLiveAudioEnabled(Context ctx, boolean enabled) {
+        rememberContext(ctx);
+        setLiveAudioEnabled(enabled);
     }
 
     public boolean isLiveAudioEnabled() {
         return liveAudioEnabled;
     }
 
+    public boolean isVisualizerReady() {
+        return visualizerActive;
+    }
+
     public boolean hasRecordAudioPermission(Context ctx) {
-        if (ctx == null) return false;
+        Context target = ctx != null ? ctx : this.appContext;
         try {
-            return ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                    == PackageManager.PERMISSION_GRANTED;
+            return permissionChecker.isGranted(target);
         } catch (Throwable ignored) {
             return false;
         }
@@ -92,33 +143,42 @@ public final class AudioEnergyAnalyzer {
 
     /**
      * Starts live Visualizer(0) FFT capture if {@code liveAudioEnabled} is true and
-     * {@link Manifest.permission#RECORD_AUDIO} is granted. Safe to call repeatedly.
+     * {@link Manifest.permission#RECORD_AUDIO} is currently granted. Re-evaluates permission
+     * dynamically on every call so newly granted permissions take effect without app restart.
      */
     public void start(Context ctx) {
-        if (!liveAudioEnabled || ctx == null || !hasRecordAudioPermission(ctx)) {
-            return;
-        }
+        rememberContext(ctx);
+        started = true;
+        refreshVisualizerState(ctx != null ? ctx : this.appContext);
+    }
+
+    private void refreshVisualizerState(Context ctx) {
+        boolean granted = hasRecordAudioPermission(ctx);
         synchronized (liveLock) {
-            if (visualizer != null) {
-                try {
-                    visualizer.setEnabled(true);
-                    return;
-                } catch (Throwable ignored) {
+            if (!started || !liveAudioEnabled || !granted) {
+                if (!granted && visualizerHandle != null) {
                     releaseVisualizerLocked();
+                } else {
+                    disableVisualizerLocked();
                 }
+                clearLiveTargetsLocked();
+                return;
+            }
+            if (visualizerHandle != null) {
+                if (visualizerHandle.setEnabled(true)) {
+                    visualizerActive = true;
+                    return;
+                }
+                releaseVisualizerLocked();
             }
             try {
-                Visualizer v = new Visualizer(0);
-                int[] range = Visualizer.getCaptureSizeRange();
-                int captureSize = chooseCaptureSize(range);
-                v.setCaptureSize(captureSize);
-
-                int maxRate = Visualizer.getMaxCaptureRate();
-                int captureRate = Math.min(Math.max(maxRate, 1000), MAX_CAPTURE_RATE_MHZ);
-                v.setDataCaptureListener(captureListener, captureRate, false, true);
-                v.setEnabled(true);
-                visualizer = v;
-                logSafeD("Visualizer(0) started: captureSize=" + captureSize + " rateMhz=" + captureRate);
+                VisualizerHandle created = visualizerFactory.createAndStart(captureListener);
+                if (created != null) {
+                    visualizerHandle = created;
+                    visualizerActive = true;
+                } else {
+                    visualizerActive = false;
+                }
             } catch (Throwable t) {
                 releaseVisualizerLocked();
                 logSafeW("Visualizer(0) unavailable, using cadence fallback: " + t.getClass().getSimpleName());
@@ -126,16 +186,23 @@ public final class AudioEnergyAnalyzer {
         }
     }
 
+    private void rememberContext(Context ctx) {
+        if (ctx == null) return;
+        try {
+            Context app = ctx.getApplicationContext();
+            this.appContext = (app != null) ? app : ctx;
+        } catch (Throwable ignored) {
+            this.appContext = ctx;
+        }
+    }
+
     /**
      * Pauses Visualizer capture and zeroes live targets (e.g. when playback pauses or display turns off).
      */
     public void pause() {
+        started = false;
         synchronized (liveLock) {
-            if (visualizer != null) {
-                try {
-                    visualizer.setEnabled(false);
-                } catch (Throwable ignored) {}
-            }
+            disableVisualizerLocked();
             clearLiveTargetsLocked();
         }
     }
@@ -144,10 +211,12 @@ public final class AudioEnergyAnalyzer {
      * Disables and releases the Visualizer and resets all internal state cleanly.
      */
     public void release() {
+        started = false;
         synchronized (liveLock) {
             releaseVisualizerLocked();
             clearLiveTargetsLocked();
         }
+        appContext = null;
         curBass = 0f;
         curMid = 0f;
         curHigh = 0f;
@@ -405,15 +474,72 @@ public final class AudioEnergyAnalyzer {
         return count;
     }
 
+    private static boolean checkAndroidRecordAudioPermission(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static VisualizerHandle createAndroidVisualizerHandle(
+            Visualizer.OnDataCaptureListener listener) {
+        try {
+            final Visualizer v = new Visualizer(0);
+            int[] range = Visualizer.getCaptureSizeRange();
+            int captureSize = chooseCaptureSize(range);
+            v.setCaptureSize(captureSize);
+
+            int maxRate = Visualizer.getMaxCaptureRate();
+            int captureRate = Math.min(Math.max(maxRate, 1000), MAX_CAPTURE_RATE_MHZ);
+            v.setDataCaptureListener(listener, captureRate, false, true);
+            v.setEnabled(true);
+            logSafeD("Visualizer(0) started: captureSize=" + captureSize + " rateMhz=" + captureRate);
+            return new VisualizerHandle() {
+                @Override
+                public boolean setEnabled(boolean enabled) {
+                    try {
+                        v.setEnabled(enabled);
+                        return true;
+                    } catch (Throwable ignored) {
+                        return false;
+                    }
+                }
+
+                @Override
+                public void release() {
+                    try {
+                        v.setEnabled(false);
+                    } catch (Throwable ignored) {}
+                    try {
+                        v.release();
+                    } catch (Throwable ignored) {}
+                }
+            };
+        } catch (Throwable t) {
+            logSafeW("Visualizer(0) unavailable, using cadence fallback: " + t.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private void disableVisualizerLocked() {
+        visualizerActive = false;
+        if (visualizerHandle != null) {
+            try {
+                visualizerHandle.setEnabled(false);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private void releaseVisualizerLocked() {
-        if (visualizer != null) {
+        visualizerActive = false;
+        if (visualizerHandle != null) {
             try {
-                visualizer.setEnabled(false);
+                visualizerHandle.release();
             } catch (Throwable ignored) {}
-            try {
-                visualizer.release();
-            } catch (Throwable ignored) {}
-            visualizer = null;
+            visualizerHandle = null;
         }
     }
 

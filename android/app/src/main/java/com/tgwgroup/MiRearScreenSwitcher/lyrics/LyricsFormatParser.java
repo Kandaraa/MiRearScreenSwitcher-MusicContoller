@@ -153,6 +153,7 @@ public final class LyricsFormatParser {
         if (xml == null || xml.trim().isEmpty()) {
             return null;
         }
+        xml = stripUtf8Bom(xml);
         try {
             XmlPullParser parser = createXmlPullParser();
             parser.setInput(new StringReader(xml));
@@ -469,7 +470,7 @@ public final class LyricsFormatParser {
             }
 
             // Non-krc1 (e.g., fmt=lrc fallback) -> decode directly as UTF-8 LRC
-            String lrcText = new String(rawBytes, StandardCharsets.UTF_8);
+            String lrcText = stripUtf8Bom(new String(rawBytes, StandardCharsets.UTF_8));
             return parseLrc(lrcText, durationMs, trackKey, title, artist, album, SyncedLyrics.SourceProvider.KUGOU);
         } catch (Throwable ignored) {
             return null;
@@ -486,6 +487,7 @@ public final class LyricsFormatParser {
         if (krcText == null || krcText.trim().isEmpty()) {
             return null;
         }
+        krcText = stripUtf8Bom(krcText);
 
         long offsetMs = 0L;
         List<DraftLine> drafts = new ArrayList<>();
@@ -593,11 +595,19 @@ public final class LyricsFormatParser {
     }
 
     private static byte[] decodeBase64Flexible(String b64) {
+        byte[] asciiBytes = b64.getBytes(StandardCharsets.UTF_8);
         try {
-            return Base64.decode(b64, Base64.DEFAULT);
+            return Base64.decode(asciiBytes, Base64.DEFAULT);
         } catch (Throwable ignored) {
-            return java.util.Base64.getMimeDecoder().decode(b64);
+            return java.util.Base64.getMimeDecoder().decode(asciiBytes);
         }
+    }
+
+    private static String stripUtf8Bom(String s) {
+        if (s != null && !s.isEmpty() && s.charAt(0) == '\uFEFF') {
+            return s.substring(1);
+        }
+        return s;
     }
 
     private static String inflateZlibToUtf8(byte[] compressed) throws Exception {
@@ -616,7 +626,7 @@ public final class LyricsFormatParser {
                     bos.write(buf, 0, count);
                 }
             }
-            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            return stripUtf8Bom(new String(bos.toByteArray(), StandardCharsets.UTF_8));
         } finally {
             inflater.end();
         }
@@ -651,6 +661,7 @@ public final class LyricsFormatParser {
         if (yaml == null || yaml.trim().isEmpty()) {
             return null;
         }
+        yaml = stripUtf8Bom(yaml);
 
         List<YamlLineDraft> yamlLines = new ArrayList<>();
         boolean inLinesSection = false;
@@ -938,6 +949,7 @@ public final class LyricsFormatParser {
         if (lrc == null || lrc.trim().isEmpty()) {
             return null;
         }
+        lrc = stripUtf8Bom(lrc);
 
         long offsetMs = 0L;
         List<RawLrcEntry> rawEntries = new ArrayList<>();
@@ -1169,6 +1181,7 @@ public final class LyricsFormatParser {
         if (yrc == null || yrc.trim().isEmpty()) {
             return null;
         }
+        yrc = stripUtf8Bom(yrc);
 
         List<DraftLine> drafts = new ArrayList<>();
         boolean anyWordSynced = false;

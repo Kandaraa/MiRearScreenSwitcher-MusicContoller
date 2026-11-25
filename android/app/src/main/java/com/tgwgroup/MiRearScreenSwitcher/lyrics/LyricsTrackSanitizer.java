@@ -101,6 +101,10 @@ public final class LyricsTrackSanitizer {
     private static final Pattern LYRICS_KEYWORD_PATTERN = Pattern.compile(
             "(?i)(?:\\blyric(?:s)?(?:\\s+video)?\\b|\\bparoles\\b|كلمات)");
 
+    // Placeholder / missing artist or album metadata values
+    private static final Pattern PLACEHOLDER_ARTIST_PATTERN = Pattern.compile(
+            "(?i)^(?:unknown(?:\\s+artist)?|<unknown>|various(?:\\s+artists?)?|v\\.?a\\.?|n/?a|none|null|untitled|no\\s+artist|-)$");
+
     // Channel/uploader/label suffix or pattern detection (handles trailing digits like MaxMusic1, MusicTV2, Records2024)
     private static final Pattern TOPIC_SUFFIX_PATTERN =
             Pattern.compile("\\s+-\\s+Topic$", Pattern.CASE_INSENSITIVE);
@@ -110,6 +114,12 @@ public final class LyricsTrackSanitizer {
                     + "\\btv\\d*\\b|\\bchannel\\d*\\b|\\blyrics?\\d*\\b|\\blyrically\\w*|"
                     + "do\\s+it\\s+yourself|universal\\s+music|\\buniversal\\b|\\bsony\\b|\\bwarner\\b|"
                     + "\\bproduction(?:s)?\\b|\\bmedia\\d*\\b|\\bnetwork\\d*\\b)");
+
+    // Strong song-title-only markers used to detect reversed metadata (e.g. title="50 Cent", artist="In Da Club ft. ... (Keefer Remix)")
+    private static final Pattern TITLE_ONLY_REMIX_OR_EDIT_SIGNAL = Pattern.compile(
+            "(?i)(?:\\bremix\\b|\\bbootleg\\b|\\bmashup\\b|\\brework\\b|\\bradio\\s+edit\\b|"
+                    + "\\bclub\\s+mix\\b|\\bextended\\s+mix\\b|\\bnightcore\\b|\\bslowed\\b|\\bsped\\s+up\\b|"
+                    + "\\blyric(?:s)?\\b|\\bparoles\\b|\\bofficial\\s+(?:video|audio|mv)\\b)");
 
     // Delimiters inside a segment
     private static final Pattern DASH_SPLIT_PATTERN =
@@ -160,11 +170,15 @@ public final class LyricsTrackSanitizer {
     private static final Pattern STANDALONE_YEAR_PATTERN = Pattern.compile("^(?:19|20)\\d{2}$");
     private static final Pattern EDGE_DASH_PATTERN = Pattern.compile("^[\\s\\-–—+|/]+|[\\s\\-–—+|/]+$");
 
-    // Featured artist clauses stripped in cleanTitle / cleanArtist
+    // Featured artist & remix/edit clauses stripped in cleanTitle / cleanArtist
     private static final Pattern PAREN_FEAT_PATTERN = Pattern.compile(
             "(?i)\\s*[\\(\\[【（]\\s*(?:feat\\.?|ft\\.?|featuring|with)\\s+[^\\)\\]】）]+[\\)\\]】）]");
     private static final Pattern TRAILING_FEAT_PATTERN = Pattern.compile(
             "(?i)\\s+(?:feat\\.?|ft\\.?|featuring)\\s+.*$");
+    private static final Pattern BRACKETED_REMIX_OR_EDIT_PATTERN = Pattern.compile(
+            "(?i)\\s*[\\(\\[【（][^\\)\\]】）]{0,48}\\b(?:remix|mix|edit|bootleg|mashup|rework|vip|flip|radio\\s+edit|club\\s+mix|extended\\s+mix|slowed|sped\\s+up|nightcore)\\b[^\\)\\]】）]{0,24}[\\)\\]】）]");
+    private static final Pattern TRAILING_REMIX_OR_EDIT_PATTERN = Pattern.compile(
+            "(?i)\\s+(?:[\\-–—]\\s*)?(?:[\\p{L}\\p{N}.'’]+\\s+){0,3}(?:remix|bootleg|mashup|rework|radio\\s+edit|club\\s+mix|extended\\s+mix|slowed|sped\\s+up|nightcore)\\s*$");
     private static final Pattern ARTIST_COLLAB_SPLIT_PATTERN = Pattern.compile(
             "(?i)\\s*(?:,|&|\\bx\\b|feat\\.?|ft\\.?|featuring)\\s*");
 
@@ -185,12 +199,24 @@ public final class LyricsTrackSanitizer {
         String safeArtist = rawArtist != null ? rawArtist.trim() : "";
         String safeAlbum = rawAlbum != null ? rawAlbum.trim() : "";
 
+        if (isPlaceholderArtist(safeArtist)) {
+            safeArtist = "";
+        }
+        if (isPlaceholderArtist(safeAlbum)) {
+            safeAlbum = "";
+        }
+
         boolean isLikelyMusicVideo = MUSIC_VIDEO_SIGNAL_PATTERN.matcher(safeTitle).find();
         boolean artistIsChannelOrEmpty = isGenericOrChannelArtist(safeArtist);
 
         String cleanedBaseArtist = normalizeSpaces(stripNoiseTags(stripTopicSuffix(safeArtist)));
-        String latinArtistPart = extractScriptPortion(cleanedBaseArtist, false);
-        String arabicArtistPart = extractScriptPortion(cleanedBaseArtist, true);
+        if (isPlaceholderArtist(cleanedBaseArtist)) {
+            cleanedBaseArtist = "";
+        }
+        boolean baseArtistMixed = SyncedLyrics.containsRtlScript(cleanedBaseArtist)
+                && containsLatinLetters(cleanedBaseArtist);
+        String latinArtistPart = baseArtistMixed ? extractScriptPortion(cleanedBaseArtist, false) : "";
+        String arabicArtistPart = baseArtistMixed ? extractScriptPortion(cleanedBaseArtist, true) : "";
 
         // 1. Split true bilingual / multi-part titles on `|` and bilingual/dashed `/`
         List<String> rawSegments = splitBilingualSegments(safeTitle);
@@ -223,7 +249,9 @@ public final class LyricsTrackSanitizer {
 
         if (dedup.isEmpty()) {
             String fallbackTitle = normalizeSpaces(safeTitle);
-            String fallbackArtist = normalizeSpaces(stripTopicSuffix(safeArtist));
+            String fallbackArtist = isPlaceholderArtist(safeArtist)
+                    ? ""
+                    : normalizeSpaces(stripTopicSuffix(safeArtist));
             addCandidateIfValid(dedup, buildCandidate(fallbackArtist, fallbackTitle));
         }
 
@@ -378,11 +406,37 @@ public final class LyricsTrackSanitizer {
 
     private static SegmentCandidates buildSingleSideSegment(String artist, String title) {
         List<QueryCandidate> primaries = new ArrayList<>(1);
-        List<QueryCandidate> fallbacks = new ArrayList<>(1);
-        primaries.add(buildCandidate(artist, title, false));
-        String coreTitle = stripParentheticalSubtitles(title);
-        if (!coreTitle.isEmpty() && !foldForMatching(coreTitle).equals(foldForMatching(title))) {
-            fallbacks.add(buildCandidate(artist, coreTitle, false));
+        List<QueryCandidate> fallbacks = new ArrayList<>(3);
+
+        String safeArtist = isPlaceholderArtist(artist) ? "" : artist;
+        boolean artistLooksLikeClutteredTitle = !safeArtist.isEmpty()
+                && !title.isEmpty()
+                && TITLE_ONLY_REMIX_OR_EDIT_SIGNAL.matcher(safeArtist).find()
+                && !TITLE_ONLY_REMIX_OR_EDIT_SIGNAL.matcher(title).find();
+
+        if (artistLooksLikeClutteredTitle) {
+            // Reversed metadata: title holds artist (e.g. "50 Cent") and artist holds cluttered song title
+            // (e.g. "In Da Club ft. 2Pac, Eminem, ... (Keefer Remix)")
+            String cleanedSwappedTitle = stripAllNoiseFromTitle(safeArtist);
+            primaries.add(buildCandidate(title, cleanedSwappedTitle, true));
+            String coreSwappedTitle = stripParentheticalSubtitles(cleanedSwappedTitle);
+            if (!coreSwappedTitle.isEmpty()
+                    && !foldForMatching(coreSwappedTitle).equals(foldForMatching(cleanedSwappedTitle))) {
+                fallbacks.add(buildCandidate(title, coreSwappedTitle, true));
+            }
+            fallbacks.add(buildCandidate(safeArtist, title, false));
+        } else {
+            primaries.add(buildCandidate(safeArtist, title, false));
+            String coreTitle = stripParentheticalSubtitles(title);
+            if (!coreTitle.isEmpty() && !foldForMatching(coreTitle).equals(foldForMatching(title))) {
+                fallbacks.add(buildCandidate(safeArtist, coreTitle, false));
+            }
+            if (!safeArtist.isEmpty() && !title.isEmpty() && !isGenericOrChannelArtist(safeArtist)) {
+                String cleanedSwappedTitle = stripAllNoiseFromTitle(safeArtist);
+                if (!cleanedSwappedTitle.isEmpty()) {
+                    fallbacks.add(buildCandidate(title, cleanedSwappedTitle, true));
+                }
+            }
         }
         return new SegmentCandidates(primaries, fallbacks);
     }
@@ -450,18 +504,26 @@ public final class LyricsTrackSanitizer {
     private static QueryCandidate buildCandidate(
             String strictArtistRaw, String strictTitleRaw, boolean isSwapped) {
         String strictTitle = normalizeSpaces(strictTitleRaw);
-        String strictArtist = normalizeSpaces(strictArtistRaw);
+        String strictArtist = isPlaceholderArtist(strictArtistRaw) ? "" : normalizeSpaces(strictArtistRaw);
 
-        String cleanTitle = stripFeatClauses(strictTitle);
+        String cleanTitle = stripRemixAndEditTags(strictTitle);
+        cleanTitle = stripFeatClauses(cleanTitle);
+        cleanTitle = stripRemixAndEditTags(cleanTitle);
         cleanTitle = normalizeSpaces(EXTRA_PUNCT_CLEAN_PATTERN.matcher(cleanTitle).replaceAll(" "));
         if (cleanTitle.isEmpty()) {
             cleanTitle = strictTitle;
         }
 
-        String cleanArtist = stripFeatClauses(strictArtist);
+        String cleanArtist = stripRemixAndEditTags(strictArtist);
+        cleanArtist = stripFeatClauses(cleanArtist);
+        cleanArtist = stripRemixAndEditTags(cleanArtist);
         cleanArtist = normalizeSpaces(EXTRA_PUNCT_CLEAN_PATTERN.matcher(cleanArtist).replaceAll(" "));
         if (cleanArtist.isEmpty()) {
             cleanArtist = strictArtist;
+        }
+        if (isPlaceholderArtist(cleanArtist)) {
+            cleanArtist = "";
+            strictArtist = "";
         }
 
         return new QueryCandidate(strictArtist, strictTitle, cleanArtist, cleanTitle, isSwapped);
@@ -581,8 +643,16 @@ public final class LyricsTrackSanitizer {
         return false;
     }
 
+    public static boolean isPlaceholderArtist(String rawArtist) {
+        if (rawArtist == null) {
+            return true;
+        }
+        String trimmed = rawArtist.trim();
+        return trimmed.isEmpty() || PLACEHOLDER_ARTIST_PATTERN.matcher(trimmed).matches();
+    }
+
     public static boolean isGenericOrChannelArtist(String rawArtist) {
-        if (rawArtist == null || rawArtist.trim().isEmpty()) {
+        if (isPlaceholderArtist(rawArtist)) {
             return true;
         }
         return CHANNEL_OR_LABEL_PATTERN.matcher(rawArtist.trim()).find();
@@ -626,6 +696,21 @@ public final class LyricsTrackSanitizer {
         String s = PAREN_FEAT_PATTERN.matcher(value).replaceAll(" ");
         s = TRAILING_FEAT_PATTERN.matcher(s).replaceAll("");
         return s.trim();
+    }
+
+    private static String stripRemixAndEditTags(String value) {
+        if (value == null || value.isEmpty()) return "";
+        String current = value;
+        for (int pass = 0; pass < 3; pass++) {
+            String next = BRACKETED_REMIX_OR_EDIT_PATTERN.matcher(current).replaceAll(" ");
+            next = TRAILING_REMIX_OR_EDIT_PATTERN.matcher(next).replaceAll("");
+            next = EDGE_DASH_PATTERN.matcher(next).replaceAll("").trim();
+            if (next.equals(current)) {
+                break;
+            }
+            current = next;
+        }
+        return normalizeSpaces(current);
     }
 
     static String extractScriptPortion(String input, boolean wantArabic) {

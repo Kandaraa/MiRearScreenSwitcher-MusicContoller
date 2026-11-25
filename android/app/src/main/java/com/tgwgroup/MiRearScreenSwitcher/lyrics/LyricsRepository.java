@@ -1722,6 +1722,7 @@ public final class LyricsRepository {
             conn.setInstanceFollowRedirects(true);
             conn.setRequestProperty("User-Agent", USER_AGENT);
             conn.setRequestProperty("Accept", "application/json, text/plain, application/xml, */*");
+            conn.setRequestProperty("Accept-Charset", StandardCharsets.UTF_8.name());
             if (extraHeaders != null) {
                 for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
                     conn.setRequestProperty(entry.getKey(), entry.getValue());
@@ -1761,6 +1762,7 @@ public final class LyricsRepository {
             conn.setRequestProperty("User-Agent", USER_AGENT);
             conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
             conn.setRequestProperty("Accept", "application/json, */*");
+            conn.setRequestProperty("Accept-Charset", StandardCharsets.UTF_8.name());
             if (extraHeaders != null) {
                 for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
                     conn.setRequestProperty(entry.getKey(), entry.getValue());
@@ -1811,7 +1813,8 @@ public final class LyricsRepository {
                 if (total > maxBytes) break;
                 bos.write(buf, 0, n);
             }
-            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            String text = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            return (!text.isEmpty() && text.charAt(0) == '\uFEFF') ? text.substring(1) : text;
         } catch (Throwable ignored) {
             return "";
         }
@@ -1933,7 +1936,7 @@ public final class LyricsRepository {
     private static String urlEncode(String s) {
         if (s == null) return "";
         try {
-            return URLEncoder.encode(s, "UTF-8");
+            return URLEncoder.encode(s, StandardCharsets.UTF_8.name());
         } catch (Throwable ignored) {
             return s;
         }

@@ -298,6 +298,76 @@ public class AudioAndMoodEngineTest {
         assertEquals(KineticMood.EDITORIAL_STAGGER, classifier.updateWithLiveEnergy(highEnergy, clock + 10_000L));
     }
 
+    // -------------------------------------------------------------------------
+    // 5. Dynamic RECORD_AUDIO Permission Re-Evaluation & Visualizer Readiness
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testAudioEnergyAnalyzerDynamicRecordAudioPermissionReEvaluation() {
+        final boolean[] permissionGranted = new boolean[]{false};
+        final int[] createCount = new int[]{0};
+        final int[] enableCount = new int[]{0};
+        final int[] disableCount = new int[]{0};
+        final int[] releaseCount = new int[]{0};
+
+        AudioEnergyAnalyzer analyzer = new AudioEnergyAnalyzer(
+                ctx -> permissionGranted[0],
+                listener -> {
+                    createCount[0]++;
+                    return new AudioEnergyAnalyzer.VisualizerHandle() {
+                        @Override
+                        public boolean setEnabled(boolean enabled) {
+                            if (enabled) enableCount[0]++;
+                            else disableCount[0]++;
+                            return true;
+                        }
+
+                        @Override
+                        public void release() {
+                            releaseCount[0]++;
+                        }
+                    };
+                });
+
+        // 1. Start while RECORD_AUDIO is denied -> Visualizer must NOT be created
+        analyzer.start(null);
+        assertFalse(analyzer.hasRecordAudioPermission(null));
+        assertFalse(analyzer.isVisualizerReady());
+        assertEquals(0, createCount[0]);
+
+        // 2. User grants RECORD_AUDIO at runtime -> setLiveAudioEnabled(true) immediately activates Visualizer
+        permissionGranted[0] = true;
+        analyzer.setLiveAudioEnabled(true);
+        assertTrue(analyzer.hasRecordAudioPermission(null));
+        assertTrue("Visualizer must activate immediately without app restart", analyzer.isVisualizerReady());
+        assertEquals(1, createCount[0]);
+
+        // 3. Disabling live audio pauses Visualizer; re-enabling re-activates it
+        analyzer.setLiveAudioEnabled(false);
+        assertFalse(analyzer.isVisualizerReady());
+        assertEquals(1, disableCount[0]);
+
+        analyzer.setLiveAudioEnabled(true);
+        assertTrue(analyzer.isVisualizerReady());
+        assertEquals(1, enableCount[0]);
+
+        // 4. Revoking permission at runtime + start() releases Visualizer cleanly
+        permissionGranted[0] = false;
+        analyzer.start(null);
+        assertFalse(analyzer.isVisualizerReady());
+        assertEquals(1, releaseCount[0]);
+
+        // 5. Re-granting permission + start() creates a fresh Visualizer cleanly
+        permissionGranted[0] = true;
+        analyzer.start(null);
+        assertTrue(analyzer.isVisualizerReady());
+        assertEquals(2, createCount[0]);
+
+        analyzer.release();
+        assertFalse(analyzer.isVisualizerReady());
+        assertEquals(2, releaseCount[0]);
+    }
+
     private static byte[] makeFftFrame(int size, int bassRe, int midRe, int highRe) {
         byte[] fft = new byte[size];
         // k = 1 -> bass (187.5 Hz at 48kHz / 256)

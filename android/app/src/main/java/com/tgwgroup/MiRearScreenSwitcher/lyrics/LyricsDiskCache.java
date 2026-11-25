@@ -236,7 +236,8 @@ public final class LyricsDiskCache {
             while ((n = fis.read(buf)) != -1) {
                 bos.write(buf, 0, n);
             }
-            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            String text = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            return (!text.isEmpty() && text.charAt(0) == '\uFEFF') ? text.substring(1) : text;
         }
     }
 
