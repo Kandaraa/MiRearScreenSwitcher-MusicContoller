@@ -1,0 +1,476 @@
+package com.tgwgroup.MiRearScreenSwitcher.lyrics;
+
+import android.Manifest;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.media.audiofx.Visualizer;
+import android.os.SystemClock;
+import android.util.Log;
+
+/**
+ * Real-time zero-allocation audio energy & beat analyzer wrapping Android {@link Visualizer}
+ * (session 0) with an automatic silence/offload watchdog and Lyrics-Cadence synthetic fallback.
+ *
+ * RECORD_AUDIO is strictly optional: if denied, disabled, or audio offload/DRM produces
+ * all-zero FFT frames, {@link #updateFrame} seamlessly synthesizes musical beat & cadence
+ * energy from the active {@link SyncedLyrics} timing.
+ */
+public final class AudioEnergyAnalyzer {
+    private static final String LOG_TAG = "MRSS_AudioEnergy";
+    private static final int MAX_CAPTURE_SIZE = 256;
+    private static final int MAX_CAPTURE_RATE_MHZ = 20_000; // 20 Hz
+    static final long LIVE_SIGNAL_STALE_MS = 1500L;
+    private static final float DEFAULT_SYNTHETIC_BPM = 112f;
+
+    private final FftBeatProcessor fftProcessor = new FftBeatProcessor();
+    private final Object liveLock = new Object();
+    private final AudioEnergySnapshot currentSnapshot = new AudioEnergySnapshot();
+
+    private Visualizer visualizer;
+    private volatile boolean liveAudioEnabled = true;
+
+    // Live FFT targets written on Visualizer callback thread, consumed on UI Choreographer thread
+    private float liveTargetBass = 0f;
+    private float liveTargetMid = 0f;
+    private float liveTargetHigh = 0f;
+    private float liveTargetOverall = 0f;
+    private float liveTargetBpm = DEFAULT_SYNTHETIC_BPM;
+    private float pendingLiveBeatImpulse = 0f;
+    private long lastNonZeroAudioMs = -10_000L;
+
+    // UI-frame smoothed state (zero allocations in updateFrame / readSnapshot)
+    private float curBass = 0f;
+    private float curMid = 0f;
+    private float curHigh = 0f;
+    private float curOverall = 0f;
+    private float curBeatImpulse = 0f;
+    private float curBpm = DEFAULT_SYNTHETIC_BPM;
+    private boolean curUsingLiveAudio = false;
+    private long lastFrameMs = -1L;
+
+    // Cached synthetic cadence metrics per SyncedLyrics reference (avoids per-frame scan)
+    private SyncedLyrics cachedLyricsRef = null;
+    private float cachedSyntheticBpm = DEFAULT_SYNTHETIC_BPM;
+    private float cachedCadenceIntensity = 0.54f;
+    private int lastActiveLineIdx = -1;
+    private int lastActiveWordIdx = -1;
+    private long lastSyntheticBeatTick = -1L;
+
+    // Pre-allocated Visualizer callback to avoid allocation on start/restart
+    private final Visualizer.OnDataCaptureListener captureListener = new Visualizer.OnDataCaptureListener() {
+        @Override
+        public void onWaveFormDataCapture(Visualizer v, byte[] waveform, int samplingRate) {
+            // Unused; waveform capture disabled for minimal overhead
+        }
+
+        @Override
+        public void onFftDataCapture(Visualizer v, byte[] fft, int samplingRate) {
+            onRawFftCaptured(fft, samplingRate, monotonicNowMs());
+        }
+    };
+
+    public void setLiveAudioEnabled(boolean enabled) {
+        this.liveAudioEnabled = enabled;
+        if (!enabled) {
+            pause();
+        }
+    }
+
+    public boolean isLiveAudioEnabled() {
+        return liveAudioEnabled;
+    }
+
+    public boolean hasRecordAudioPermission(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Starts live Visualizer(0) FFT capture if {@code liveAudioEnabled} is true and
+     * {@link Manifest.permission#RECORD_AUDIO} is granted. Safe to call repeatedly.
+     */
+    public void start(Context ctx) {
+        if (!liveAudioEnabled || ctx == null || !hasRecordAudioPermission(ctx)) {
+            return;
+        }
+        synchronized (liveLock) {
+            if (visualizer != null) {
+                try {
+                    visualizer.setEnabled(true);
+                    return;
+                } catch (Throwable ignored) {
+                    releaseVisualizerLocked();
+                }
+            }
+            try {
+                Visualizer v = new Visualizer(0);
+                int[] range = Visualizer.getCaptureSizeRange();
+                int captureSize = chooseCaptureSize(range);
+                v.setCaptureSize(captureSize);
+
+                int maxRate = Visualizer.getMaxCaptureRate();
+                int captureRate = Math.min(Math.max(maxRate, 1000), MAX_CAPTURE_RATE_MHZ);
+                v.setDataCaptureListener(captureListener, captureRate, false, true);
+                v.setEnabled(true);
+                visualizer = v;
+                logSafeD("Visualizer(0) started: captureSize=" + captureSize + " rateMhz=" + captureRate);
+            } catch (Throwable t) {
+                releaseVisualizerLocked();
+                logSafeW("Visualizer(0) unavailable, using cadence fallback: " + t.getClass().getSimpleName());
+            }
+        }
+    }
+
+    /**
+     * Pauses Visualizer capture and zeroes live targets (e.g. when playback pauses or display turns off).
+     */
+    public void pause() {
+        synchronized (liveLock) {
+            if (visualizer != null) {
+                try {
+                    visualizer.setEnabled(false);
+                } catch (Throwable ignored) {}
+            }
+            clearLiveTargetsLocked();
+        }
+    }
+
+    /**
+     * Disables and releases the Visualizer and resets all internal state cleanly.
+     */
+    public void release() {
+        synchronized (liveLock) {
+            releaseVisualizerLocked();
+            clearLiveTargetsLocked();
+        }
+        curBass = 0f;
+        curMid = 0f;
+        curHigh = 0f;
+        curOverall = 0f;
+        curBeatImpulse = 0f;
+        curBpm = DEFAULT_SYNTHETIC_BPM;
+        curUsingLiveAudio = false;
+        lastFrameMs = -1L;
+        lastActiveLineIdx = -1;
+        lastActiveWordIdx = -1;
+        lastSyntheticBeatTick = -1L;
+        cachedLyricsRef = null;
+        currentSnapshot.reset();
+    }
+
+    /**
+     * Package-private direct FFT hook used by {@link #captureListener} and host-JVM unit tests.
+     * Performs zero heap allocations.
+     */
+    void onRawFftCaptured(byte[] fft, int samplingRateMhz, long nowElapsedMs) {
+        if (!liveAudioEnabled) return;
+        boolean hasNonZero = fftProcessor.processFft(fft, samplingRateMhz, nowElapsedMs);
+        if (!hasNonZero) {
+            return;
+        }
+        synchronized (liveLock) {
+            lastNonZeroAudioMs = nowElapsedMs;
+            liveTargetBass = fftProcessor.getBass();
+            liveTargetMid = fftProcessor.getMid();
+            liveTargetHigh = fftProcessor.getHigh();
+            liveTargetOverall = fftProcessor.getOverall();
+            liveTargetBpm = fftProcessor.getEstimatedBpm();
+            if (fftProcessor.wasBeatDetected()) {
+                pendingLiveBeatImpulse = 1.0f;
+            }
+        }
+    }
+
+    /**
+     * Advances smoothing, beat-impulse decay, and synthetic cadence fallback for one display frame.
+     * Guaranteed zero heap allocations.
+     */
+    public void updateFrame(
+            long nowElapsedMs,
+            long trackPositionMs,
+            boolean isPlaying,
+            SyncedLyrics lyrics,
+            int activeLineIdx,
+            int activeWordIdx,
+            float playbackSpeed,
+            AudioEnergySnapshot out) {
+        long dtMs;
+        if (lastFrameMs < 0L) {
+            dtMs = 16L;
+        } else {
+            long rawDt = nowElapsedMs - lastFrameMs;
+            dtMs = rawDt < 1L ? 1L : (rawDt > 50L ? 50L : rawDt);
+        }
+        lastFrameMs = nowElapsedMs;
+
+        float bandAlpha = 1f - (float) Math.exp(-dtMs / 65.0);
+        float pauseDecayAlpha = 1f - (float) Math.exp(-dtMs / 180.0);
+        // Smooth beat transient decay (~220ms effective envelope)
+        float impulseDecay = (float) Math.exp(-dtMs / 95.0);
+        float bpmAlpha = 1f - (float) Math.exp(-dtMs / 400.0);
+
+        if (!isPlaying) {
+            curBass += (0f - curBass) * pauseDecayAlpha;
+            curMid += (0f - curMid) * pauseDecayAlpha;
+            curHigh += (0f - curHigh) * pauseDecayAlpha;
+            curOverall += (0f - curOverall) * pauseDecayAlpha;
+            curBeatImpulse *= impulseDecay;
+            if (curBass < 0.001f) curBass = 0f;
+            if (curMid < 0.001f) curMid = 0f;
+            if (curHigh < 0.001f) curHigh = 0f;
+            if (curOverall < 0.001f) curOverall = 0f;
+            if (curBeatImpulse < 0.001f) curBeatImpulse = 0f;
+            curUsingLiveAudio = false;
+            synchronized (liveLock) {
+                pendingLiveBeatImpulse = 0f;
+            }
+            writeSnapshot(out);
+            return;
+        }
+
+        // Snapshot live FFT targets atomically
+        float targetBass;
+        float targetMid;
+        float targetHigh;
+        float targetOverall;
+        float targetBpm;
+        float consumedBeat;
+        boolean liveFresh;
+
+        synchronized (liveLock) {
+            liveFresh = liveAudioEnabled
+                    && lastNonZeroAudioMs >= 0L
+                    && (nowElapsedMs - lastNonZeroAudioMs) <= LIVE_SIGNAL_STALE_MS;
+            targetBass = liveTargetBass;
+            targetMid = liveTargetMid;
+            targetHigh = liveTargetHigh;
+            targetOverall = liveTargetOverall;
+            targetBpm = liveTargetBpm;
+            consumedBeat = pendingLiveBeatImpulse;
+            pendingLiveBeatImpulse = 0f;
+        }
+
+        if (liveFresh) {
+            curUsingLiveAudio = true;
+            curBass += (targetBass - curBass) * bandAlpha;
+            curMid += (targetMid - curMid) * bandAlpha;
+            curHigh += (targetHigh - curHigh) * bandAlpha;
+            curOverall += (targetOverall - curOverall) * bandAlpha;
+            curBeatImpulse *= impulseDecay;
+            if (consumedBeat > curBeatImpulse) {
+                curBeatImpulse = consumedBeat;
+            }
+            curBpm += (clampRange(targetBpm, 60f, 180f) - curBpm) * bpmAlpha;
+            lastActiveLineIdx = activeLineIdx;
+            lastActiveWordIdx = activeWordIdx;
+        } else {
+            // Automatic Lyrics-Cadence synthetic fallback
+            curUsingLiveAudio = false;
+            updateCachedLyricsCadence(lyrics);
+
+            float safeSpeed = clampRange(playbackSpeed > 0f ? playbackSpeed : 1f, 0.5f, 2.0f);
+            float effBpm = clampRange(cachedSyntheticBpm * safeSpeed, 60f, 180f);
+            double beatPeriodMs = 60_000.0 / effBpm;
+            long clockPosMs = trackPositionMs > 0L ? trackPositionMs : nowElapsedMs;
+            if (clockPosMs < 0L) clockPosMs = 0L;
+
+            long beatTick = (long) Math.floor(clockPosMs / beatPeriodMs);
+            double beatPhase = (clockPosMs - (beatTick * beatPeriodMs)) / beatPeriodMs;
+            if (beatPhase < 0.0) beatPhase = 0.0;
+            if (beatPhase > 1.0) beatPhase = 1.0;
+
+            boolean beatCrossed = (lastSyntheticBeatTick >= 0L && beatTick != lastSyntheticBeatTick);
+            lastSyntheticBeatTick = beatTick;
+
+            boolean lineChanged = (activeLineIdx >= 0 && activeLineIdx != lastActiveLineIdx);
+            boolean wordChanged = (activeWordIdx >= 0 && activeWordIdx != lastActiveWordIdx);
+            lastActiveLineIdx = activeLineIdx;
+            lastActiveWordIdx = activeWordIdx;
+
+            float downbeatWave = (float) Math.pow(Math.max(0.0, Math.cos(beatPhase * Math.PI)), 2.0);
+            float midWave = 0.5f + 0.5f * (float) Math.sin(beatPhase * Math.PI * 2.0 + 0.6);
+            float highWave = (float) Math.abs(Math.sin(beatPhase * Math.PI * 2.0));
+
+            float intensity = cachedCadenceIntensity;
+            float synBass = clamp01(intensity * (0.34f + 0.52f * downbeatWave));
+            float synMid = clamp01(intensity * (0.36f + 0.34f * midWave) + (wordChanged ? 0.16f : 0f));
+            float synHigh = clamp01(intensity * (0.24f + 0.28f * highWave) + (lineChanged ? 0.14f : 0f));
+            float synOverall = clamp01(synBass * 0.45f + synMid * 0.35f + synHigh * 0.20f);
+
+            curBass += (synBass - curBass) * bandAlpha;
+            curMid += (synMid - curMid) * bandAlpha;
+            curHigh += (synHigh - curHigh) * bandAlpha;
+            curOverall += (synOverall - curOverall) * bandAlpha;
+
+            curBeatImpulse *= impulseDecay;
+            if (beatCrossed) {
+                curBeatImpulse = Math.max(curBeatImpulse, 0.72f);
+            }
+            if (lineChanged) {
+                curBeatImpulse = Math.max(curBeatImpulse, 0.55f);
+            } else if (wordChanged) {
+                curBeatImpulse = Math.max(curBeatImpulse, 0.32f);
+            }
+            curBpm += (effBpm - curBpm) * bpmAlpha;
+        }
+
+        curBass = clamp01(curBass);
+        curMid = clamp01(curMid);
+        curHigh = clamp01(curHigh);
+        curOverall = clamp01(curOverall);
+        curBeatImpulse = clamp01(curBeatImpulse);
+        curBpm = clampRange(curBpm, 60f, 180f);
+
+        writeSnapshot(out);
+    }
+
+    /**
+     * Copies the latest computed energy snapshot into {@code out} with zero heap allocations.
+     */
+    public void readSnapshot(AudioEnergySnapshot out) {
+        if (out != null) {
+            out.copyFrom(currentSnapshot);
+        }
+    }
+
+    private void writeSnapshot(AudioEnergySnapshot out) {
+        currentSnapshot.bass = curBass;
+        currentSnapshot.mid = curMid;
+        currentSnapshot.high = curHigh;
+        currentSnapshot.overall = curOverall;
+        currentSnapshot.beatImpulse = curBeatImpulse;
+        currentSnapshot.estimatedBpm = curBpm;
+        currentSnapshot.usingLiveAudio = curUsingLiveAudio;
+        if (out != null) {
+            out.copyFrom(currentSnapshot);
+        }
+    }
+
+    private void updateCachedLyricsCadence(SyncedLyrics lyrics) {
+        if (lyrics == cachedLyricsRef) {
+            return;
+        }
+        cachedLyricsRef = lyrics;
+        if (lyrics == null || lyrics.lines.isEmpty()) {
+            cachedSyntheticBpm = DEFAULT_SYNTHETIC_BPM;
+            cachedCadenceIntensity = 0.54f;
+            return;
+        }
+
+        int lineCount = lyrics.lines.size();
+        int totalWords = 0;
+        long firstStart = Long.MAX_VALUE;
+        long lastEnd = 0L;
+        for (int i = 0; i < lineCount; i++) {
+            SyncedLyrics.LyricLine line = lyrics.lines.get(i);
+            if (line.startTimeMs < firstStart) firstStart = line.startTimeMs;
+            if (line.endTimeMs > lastEnd) lastEnd = line.endTimeMs;
+            int wCount = line.words.size();
+            totalWords += (wCount > 0) ? wCount : countSpaceTokens(line.text);
+        }
+
+        long spanMs = (lastEnd > firstStart) ? (lastEnd - firstStart) : lyrics.durationMs;
+        if (spanMs < 2000L) {
+            cachedSyntheticBpm = DEFAULT_SYNTHETIC_BPM;
+            cachedCadenceIntensity = 0.54f;
+            return;
+        }
+
+        float wpm = (totalWords * 60_000f) / (float) spanMs;
+        // Map lyrical density (40..180 WPM) to musical synthetic BPM (76..146) and intensity (0.36..0.78)
+        float t = clamp01((wpm - 40f) / 140f);
+        cachedSyntheticBpm = 76f + t * 70f;
+        cachedCadenceIntensity = 0.36f + t * 0.42f;
+    }
+
+    private static int countSpaceTokens(String text) {
+        if (text == null || text.isEmpty()) return 0;
+        int count = 0;
+        boolean inToken = false;
+        int len = text.length();
+        for (int i = 0; i < len; i++) {
+            boolean ws = Character.isWhitespace(text.charAt(i));
+            if (!ws && !inToken) {
+                count++;
+                inToken = true;
+            } else if (ws) {
+                inToken = false;
+            }
+        }
+        return count;
+    }
+
+    private void releaseVisualizerLocked() {
+        if (visualizer != null) {
+            try {
+                visualizer.setEnabled(false);
+            } catch (Throwable ignored) {}
+            try {
+                visualizer.release();
+            } catch (Throwable ignored) {}
+            visualizer = null;
+        }
+    }
+
+    private void clearLiveTargetsLocked() {
+        liveTargetBass = 0f;
+        liveTargetMid = 0f;
+        liveTargetHigh = 0f;
+        liveTargetOverall = 0f;
+        liveTargetBpm = DEFAULT_SYNTHETIC_BPM;
+        pendingLiveBeatImpulse = 0f;
+        lastNonZeroAudioMs = -10_000L;
+        fftProcessor.reset();
+    }
+
+    static int chooseCaptureSize(int[] range) {
+        if (range == null || range.length < 2) {
+            return MAX_CAPTURE_SIZE;
+        }
+        int minSize = Math.max(128, range[0]);
+        int maxAllowed = Math.min(range[1], MAX_CAPTURE_SIZE);
+        if (maxAllowed < minSize) {
+            return minSize;
+        }
+        int size = 1;
+        while ((size << 1) <= maxAllowed) {
+            size <<= 1;
+        }
+        return Math.max(minSize, size);
+    }
+
+    private static long monotonicNowMs() {
+        try {
+            return SystemClock.elapsedRealtime();
+        } catch (Throwable ignored) {
+            return System.nanoTime() / 1_000_000L;
+        }
+    }
+
+    private static void logSafeD(String msg) {
+        try {
+            Log.d(LOG_TAG, msg);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void logSafeW(String msg) {
+        try {
+            Log.w(LOG_TAG, msg);
+        } catch (Throwable ignored) {}
+    }
+
+    private static float clamp01(float v) {
+        if (Float.isNaN(v) || v < 0f) return 0f;
+        return Math.min(v, 1f);
+    }
+
+    private static float clampRange(float v, float min, float max) {
+        if (Float.isNaN(v)) return min;
+        return Math.max(min, Math.min(v, max));
+    }
+}
