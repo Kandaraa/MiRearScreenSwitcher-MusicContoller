@@ -24,7 +24,6 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.InsetDrawable;
 import android.hardware.display.DisplayManager;
 import android.media.AudioManager;
 import android.media.session.PlaybackState;
@@ -105,6 +104,7 @@ public class RearMediaShadeController {
 
     // Timers
     private static final long ACTIVE_IDLE_TIMEOUT_MS = 10_000L;
+    private static final long PAUSED_LYRICS_AOD_TIMEOUT_MS = 18_000L;
     private static final long AOD_TRACK_CHANGE_WAKE_MS = 6_000L;
     private static final long PAUSED_AOD_SAFETY_TIMEOUT_MS = 300_000L;
     private static final long PROGRESS_TICK_MS = 500L;
@@ -290,12 +290,12 @@ public class RearMediaShadeController {
     private ImageView lyricsToggleButton;
     private ImageView lyricsCloseButton;
     private boolean lyricsModeActive = false;
+    private boolean resumeLyricsAfterAodWake = false;
     private boolean currentTrackHasSyncedLyrics = false;
     private String lastAvailabilityTrackKey = "";
     private boolean lastLyricsPlayingState = false;
     private String lastLyricsTrackKey = "";
     private SyncedLyrics displayedLyrics = null;
-    private long activeLyricsFetchSeq = 0L;
     private Bitmap lastPaletteBitmap = null;
     private int lastPaletteAccent = 0;
     private SharedPreferences lyricsSharedPrefs;
@@ -310,6 +310,7 @@ public class RearMediaShadeController {
 
     // Timers
     private final Runnable activeIdleToAodRunnable = this::transitionToAod;
+    private final Runnable pausedLyricsToAodRunnable = this::transitionToAod;
     private final Runnable pausedSafetyDismissRunnable = this::handlePausedSafetyTimeout;
 
     private void handlePausedSafetyTimeout() {
@@ -543,12 +544,16 @@ public class RearMediaShadeController {
         }
 
         if (!hostPaused) {
-            if (mode == Mode.AOD && titleChanged) {
-                Log.d(TAG, "🎵 Track changed in AOD -> waking to ACTIVE for 6s: " + newState.title);
-                wakeFromAodToActive(AOD_TRACK_CHANGE_WAKE_MS);
+            if (mode == Mode.AOD && (titleChanged || (resumeLyricsAfterAodWake && newState.isPlaying))) {
+                Log.d(TAG, newState.isPlaying && resumeLyricsAfterAodWake
+                        ? "▶️ Playback resumed in AOD -> waking back to KandaVerso: " + newState.title
+                        : "🎵 Track changed in AOD -> waking to ACTIVE for 6s: " + newState.title);
+                wakeFromAodToActive(resumeLyricsAfterAodWake ? ACTIVE_IDLE_TIMEOUT_MS : AOD_TRACK_CHANGE_WAKE_MS);
             } else if (mode == Mode.ACTIVE) {
                 if (!lyricsModeActive) {
                     restartProgressTickerIfNeeded();
+                } else {
+                    updatePausedLyricsAodTimer();
                 }
                 updatePausedSafetyTimer();
             } else {
@@ -563,6 +568,7 @@ public class RearMediaShadeController {
         hostPaused = true;
         mainHandler.removeCallbacks(progressTickRunnable);
         mainHandler.removeCallbacks(activeIdleToAodRunnable);
+        mainHandler.removeCallbacks(pausedLyricsToAodRunnable);
         mainHandler.removeCallbacks(aodBurnInTickRunnable);
         pauseLyricsEngine();
     }
@@ -588,6 +594,7 @@ public class RearMediaShadeController {
             applyWindowBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE);
             if (lyricsModeActive) {
                 resumeLyricsEngineIfVisible();
+                updatePausedLyricsAodTimer();
             } else {
                 restartProgressTickerIfNeeded();
                 resetActiveIdleTimer(ACTIVE_IDLE_TIMEOUT_MS);
@@ -750,9 +757,13 @@ public class RearMediaShadeController {
         if (lyricsCloseButton != null) {
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) lyricsCloseButton.getLayoutParams();
             if (lp != null) {
-                // Tucked closely into Display 1's top-right corner with a generous 44dp invisible touch zone
+                // Tucked closely into Display 1's unobstructed outer top corner with a generous 44dp touch zone
+                lp.gravity = cameraOnLeft
+                        ? (Gravity.TOP | Gravity.END)
+                        : (Gravity.TOP | Gravity.START);
                 lp.topMargin = dp(2);
-                lp.rightMargin = cameraOnLeft ? dp(6) : Math.max(dp(6), rightPad - dp(12));
+                lp.leftMargin = cameraOnLeft ? 0 : dp(6);
+                lp.rightMargin = cameraOnLeft ? dp(6) : 0;
                 lyricsCloseButton.setLayoutParams(lp);
             }
         }
@@ -1411,31 +1422,41 @@ public class RearMediaShadeController {
     // =========================================================================
 
     private void transitionToAod() {
-        if (destroyed || hostPaused || mode != Mode.ACTIVE || animating || lyricsModeActive) return;
+        boolean fromPausedLyrics = lyricsModeActive;
+        if (destroyed || hostPaused || mode != Mode.ACTIVE || animating) return;
+        if (fromPausedLyrics && (currentMedia == null || currentMedia.isPlaying)) return;
 
-        Log.d(TAG, "🌙 Transitioning RearMediaActivity -> OLED AOD");
+        Log.d(TAG, fromPausedLyrics
+                ? "🌙 Paused in KandaVerso for 18s -> OLED AOD"
+                : "🌙 Transitioning RearMediaActivity -> OLED AOD");
         pauseLyricsEngine();
+        resumeLyricsAfterAodWake = fromPausedLyrics;
         mode = Mode.AOD;
         mainHandler.removeCallbacks(progressTickRunnable);
         mainHandler.removeCallbacks(activeIdleToAodRunnable);
+        mainHandler.removeCallbacks(pausedLyricsToAodRunnable);
 
         updateClockTexts();
         aodLayer.animate().cancel();
         activeLayer.animate().cancel();
+        if (lyricsLayer != null) {
+            lyricsLayer.animate().cancel();
+        }
 
+        final View outgoingLayer = (fromPausedLyrics && lyricsLayer != null) ? lyricsLayer : activeLayer;
         aodLayer.setVisibility(View.VISIBLE);
         aodLayer.setAlpha(0f);
         aodLayer.animate().alpha(1f).setDuration(AOD_FADE_IN_MS).setListener(null).start();
 
-        activeLayer.animate()
+        outgoingLayer.animate()
                 .alpha(0f)
                 .setDuration(AOD_FADE_IN_MS)
                 .setListener(new AnimatorListenerAdapter() {
                     @Override
                     public void onAnimationEnd(Animator animation) {
-                        activeLayer.animate().setListener(null);
+                        outgoingLayer.animate().setListener(null);
                         if (mode == Mode.AOD) {
-                            activeLayer.setVisibility(View.GONE);
+                            outgoingLayer.setVisibility(View.GONE);
                         }
                     }
                 })
@@ -1451,7 +1472,16 @@ public class RearMediaShadeController {
     private void wakeFromAodToActive(long idleTimeoutMs) {
         if (destroyed || hostPaused) return;
 
-        Log.d(TAG, "☀️ Waking RearMediaActivity from OLED AOD -> ACTIVE");
+        boolean restoreLyrics = resumeLyricsAfterAodWake
+                && lyricsModeActive
+                && lyricsPrefs.lyricsEnabled
+                && lyricsLayer != null
+                && kineticLyricsView != null;
+        resumeLyricsAfterAodWake = false;
+
+        Log.d(TAG, restoreLyrics
+                ? "☀️ Waking RearMediaActivity from OLED AOD -> KandaVerso"
+                : "☀️ Waking RearMediaActivity from OLED AOD -> ACTIVE");
         mode = Mode.ACTIVE;
         mainHandler.removeCallbacks(aodBurnInTickRunnable);
 
@@ -1463,10 +1493,27 @@ public class RearMediaShadeController {
 
         activeLayer.animate().cancel();
         aodLayer.animate().cancel();
+        if (lyricsLayer != null) {
+            lyricsLayer.animate().cancel();
+        }
 
-        activeLayer.setVisibility(View.VISIBLE);
-        activeLayer.setAlpha(0f);
-        activeLayer.animate().alpha(1f).setDuration(AOD_WAKE_MS).setListener(null).start();
+        if (restoreLyrics) {
+            activeLayer.setVisibility(View.GONE);
+            activeLayer.setAlpha(0f);
+            lyricsLayer.setVisibility(View.VISIBLE);
+            lyricsLayer.setAlpha(0f);
+            lyricsLayer.animate().alpha(1f).setDuration(AOD_WAKE_MS).setListener(null).start();
+        } else {
+            lyricsModeActive = false;
+            updateLyricsToggleVisualState(false);
+            if (lyricsLayer != null) {
+                lyricsLayer.setVisibility(View.GONE);
+                lyricsLayer.setAlpha(0f);
+            }
+            activeLayer.setVisibility(View.VISIBLE);
+            activeLayer.setAlpha(0f);
+            activeLayer.animate().alpha(1f).setDuration(AOD_WAKE_MS).setListener(null).start();
+        }
 
         aodLayer.animate()
                 .alpha(0f)
@@ -1482,13 +1529,22 @@ public class RearMediaShadeController {
                 })
                 .start();
 
-        restartProgressTickerIfNeeded();
-        resetActiveIdleTimer(idleTimeoutMs);
+        if (restoreLyrics) {
+            syncCurrentTrackToLyricsView(false);
+            syncMediaVolumeToLyricsView();
+            resumeLyricsEngineIfVisible();
+            updatePausedLyricsAodTimer();
+        } else {
+            restartProgressTickerIfNeeded();
+            resetActiveIdleTimer(idleTimeoutMs);
+        }
         updatePausedSafetyTimer();
     }
 
     private void setActiveVisualsImmediate() {
         lyricsModeActive = false;
+        resumeLyricsAfterAodWake = false;
+        mainHandler.removeCallbacks(pausedLyricsToAodRunnable);
         pauseLyricsEngine();
         updateLyricsToggleVisualState(false);
         if (lyricsLayer != null) {
@@ -1553,8 +1609,17 @@ public class RearMediaShadeController {
         }
     }
 
+    private void updatePausedLyricsAodTimer() {
+        mainHandler.removeCallbacks(pausedLyricsToAodRunnable);
+        if (!destroyed && !hostPaused && mode == Mode.ACTIVE
+                && lyricsModeActive && currentMedia != null && !currentMedia.isPlaying) {
+            mainHandler.postDelayed(pausedLyricsToAodRunnable, PAUSED_LYRICS_AOD_TIMEOUT_MS);
+        }
+    }
+
     private void cancelAllTimers() {
         mainHandler.removeCallbacks(activeIdleToAodRunnable);
+        mainHandler.removeCallbacks(pausedLyricsToAodRunnable);
         mainHandler.removeCallbacks(pausedSafetyDismissRunnable);
         mainHandler.removeCallbacks(progressTickRunnable);
         mainHandler.removeCallbacks(aodBurnInTickRunnable);
@@ -1566,6 +1631,7 @@ public class RearMediaShadeController {
         cancelAllTimers();
         pauseLyricsEngine();
         lyricsModeActive = false;
+        resumeLyricsAfterAodWake = false;
         animating = true;
         shadeContentRoot.animate().cancel();
         shadeContentRoot.animate()
@@ -1629,9 +1695,12 @@ public class RearMediaShadeController {
         syncCurrentTrackToLyricsView(true);
         syncMediaVolumeToLyricsView();
         resumeLyricsEngineIfVisible();
+        updatePausedLyricsAodTimer();
     }
 
     public void exitLyricsMode(boolean animate) {
+        resumeLyricsAfterAodWake = false;
+        mainHandler.removeCallbacks(pausedLyricsToAodRunnable);
         if (!lyricsModeActive) {
             pauseLyricsEngine();
             return;
@@ -1761,7 +1830,7 @@ public class RearMediaShadeController {
             kineticLyricsView.setLoading(true);
         }
 
-        final long reqSeq = repo.fetchLyricsAsync(
+        repo.fetchLyricsAsync(
                 media.title,
                 media.artist,
                 media.album,
@@ -1790,7 +1859,6 @@ public class RearMediaShadeController {
                         kineticLyricsView.setLoading(false);
                     }
                 }));
-        activeLyricsFetchSeq = reqSeq;
     }
 
     private static boolean shouldAcceptIncomingLyrics(SyncedLyrics current, SyncedLyrics incoming) {
@@ -1935,7 +2003,7 @@ public class RearMediaShadeController {
     }
 
     private void syncMediaVolumeToLyricsView() {
-        if (destroyed || kineticLyricsView == null) return;
+        if (destroyed || hostPaused || !lyricsModeActive || kineticLyricsView == null) return;
         try {
             AudioManager am = audioManager != null
                     ? audioManager
@@ -2029,6 +2097,7 @@ public class RearMediaShadeController {
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     resetActiveIdleTimer(ACTIVE_IDLE_TIMEOUT_MS);
+                    updatePausedLyricsAodTimer();
                     downRawX = ev.getRawX();
                     downRawY = ev.getRawY();
                     draggingUp = false;
@@ -2082,6 +2151,7 @@ public class RearMediaShadeController {
                     addRawVelocityEvent(velocityTracker, ev);
                     if (mode == Mode.ACTIVE) {
                         resetActiveIdleTimer(ACTIVE_IDLE_TIMEOUT_MS);
+                        updatePausedLyricsAodTimer();
                     }
                     return true;
 

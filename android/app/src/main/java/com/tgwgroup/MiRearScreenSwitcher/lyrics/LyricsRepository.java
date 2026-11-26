@@ -4,6 +4,8 @@ import android.content.Context;
 import android.os.SystemClock;
 import android.util.Log;
 
+import com.tgwgroup.MiRearScreenSwitcher.BuildConfig;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -2168,6 +2170,7 @@ public final class LyricsRepository {
     }
 
     private static void logSafeD(String msg) {
+        if (!BuildConfig.DEBUG) return;
         try {
             Log.d(LOG_TAG, msg);
         } catch (Throwable ignored) {}

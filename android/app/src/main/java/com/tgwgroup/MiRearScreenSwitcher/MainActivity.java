@@ -17,7 +17,6 @@ package com.tgwgroup.MiRearScreenSwitcher;
 
 import android.Manifest;
 import android.content.ComponentName;
-import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
@@ -376,6 +375,7 @@ public class MainActivity extends FlutterActivity {
         
         // 清除静态实例
         currentInstance = null;
+        pendingRecordAudioResult = null;
         
         TaskServiceManager.getInstance(this).removeListener(backendListener);
         Shizuku.removeBinderReceivedListener(binderReceivedListener);
@@ -1318,9 +1318,10 @@ public class MainActivity extends FlutterActivity {
                                     (call.arguments instanceof java.util.Map)
                                             ? (java.util.Map<String, Object>) call.arguments
                                             : null;
-                            com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences
-                                    .updateFromMap(this, updates);
-                            result.success(buildLyricsSettingsMap());
+                            com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.Snapshot updated =
+                                    com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences
+                                            .updateFromMap(this, updates);
+                            result.success(updated.toMap());
                         } catch (Exception e) {
                             Log.e(TAG, "Failed to update lyrics settings", e);
                             result.error("ERROR", e.getMessage(), null);
@@ -1330,9 +1331,10 @@ public class MainActivity extends FlutterActivity {
 
                     case "resetCameraRings": {
                         try {
-                            com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences
-                                    .resetCameraRings(this);
-                            result.success(buildLyricsSettingsMap());
+                            com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.Snapshot updated =
+                                    com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences
+                                            .resetCameraRings(this);
+                            result.success(updated.toMap());
                         } catch (Exception e) {
                             Log.e(TAG, "Failed to reset camera rings", e);
                             result.error("ERROR", e.getMessage(), null);
@@ -1367,27 +1369,31 @@ public class MainActivity extends FlutterActivity {
                     }
 
                     case "clearLyricsCache": {
-                        try {
-                            int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
-                                    .getInstance(this)
-                                    .clearLyricsCache();
-                            result.success(remaining);
-                        } catch (Exception e) {
-                            Log.e(TAG, "Failed to clear lyrics cache", e);
-                            result.error("ERROR", e.getMessage(), null);
-                        }
+                        taskCallExecutor.execute(() -> {
+                            try {
+                                int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
+                                        .getInstance(MainActivity.this)
+                                        .clearLyricsCache();
+                                runOnUiThread(() -> result.success(remaining));
+                            } catch (Exception e) {
+                                Log.e(TAG, "Failed to clear lyrics cache", e);
+                                runOnUiThread(() -> result.error("ERROR", e.getMessage(), null));
+                            }
+                        });
                         break;
                     }
 
                     case "clearSavedSyncOffsets": {
-                        try {
-                            int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore
-                                    .clearAll(this);
-                            result.success(remaining);
-                        } catch (Exception e) {
-                            Log.e(TAG, "Failed to clear saved sync offsets", e);
-                            result.error("ERROR", e.getMessage(), null);
-                        }
+                        taskCallExecutor.execute(() -> {
+                            try {
+                                int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore
+                                        .clearAll(MainActivity.this);
+                                runOnUiThread(() -> result.success(remaining));
+                            } catch (Exception e) {
+                                Log.e(TAG, "Failed to clear saved sync offsets", e);
+                                runOnUiThread(() -> result.error("ERROR", e.getMessage(), null));
+                            }
+                        });
                         break;
                     }
 
@@ -1421,16 +1427,18 @@ public class MainActivity extends FlutterActivity {
                     }
 
                     case "deleteCachedLyric": {
-                        try {
-                            String cacheKey = call.argument("cacheKey");
-                            int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
-                                    .getInstance(this)
-                                    .deleteCachedTrack(cacheKey);
-                            result.success(remaining);
-                        } catch (Exception e) {
-                            Log.e(TAG, "Failed to delete cached lyric", e);
-                            result.error("ERROR", e.getMessage(), null);
-                        }
+                        final String cacheKey = call.argument("cacheKey");
+                        taskCallExecutor.execute(() -> {
+                            try {
+                                int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
+                                        .getInstance(MainActivity.this)
+                                        .deleteCachedTrack(cacheKey);
+                                runOnUiThread(() -> result.success(remaining));
+                            } catch (Exception e) {
+                                Log.e(TAG, "Failed to delete cached lyric", e);
+                                runOnUiThread(() -> result.error("ERROR", e.getMessage(), null));
+                            }
+                        });
                         break;
                     }
 
@@ -1464,15 +1472,17 @@ public class MainActivity extends FlutterActivity {
                     }
 
                     case "deleteSavedOffset": {
-                        try {
-                            String offsetKey = call.argument("offsetKey");
-                            int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore
-                                    .deleteEntry(this, offsetKey);
-                            result.success(remaining);
-                        } catch (Exception e) {
-                            Log.e(TAG, "Failed to delete saved sync offset", e);
-                            result.error("ERROR", e.getMessage(), null);
-                        }
+                        final String offsetKey = call.argument("offsetKey");
+                        taskCallExecutor.execute(() -> {
+                            try {
+                                int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore
+                                        .deleteEntry(MainActivity.this, offsetKey);
+                                runOnUiThread(() -> result.success(remaining));
+                            } catch (Exception e) {
+                                Log.e(TAG, "Failed to delete saved sync offset", e);
+                                runOnUiThread(() -> result.error("ERROR", e.getMessage(), null));
+                            }
+                        });
                         break;
                     }
                     

@@ -37,6 +37,7 @@ public final class LyricsDiskCache {
 
     private final File cacheDir;
     private final Object lock = new Object();
+    private final Object diskIoLock = new Object();
 
     private final LinkedHashMap<String, SyncedLyrics> memoryLru =
             new LinkedHashMap<String, SyncedLyrics>(MEMORY_CACHE_MAX_ENTRIES + 2, 0.75f, true) {
@@ -139,48 +140,56 @@ public final class LyricsDiskCache {
         }
 
         File file = getCacheFile(lyrics.trackKey);
-        if (file != null && file.isFile()) {
-            try {
-                String existingRaw = readUtf8File(file);
-                if (existingRaw != null && !existingRaw.isEmpty()) {
-                    SyncedLyrics existingDisk = SyncedLyrics.fromJson(new JSONObject(existingRaw));
-                    if (existingDisk != null
-                            && isDurationCompatible(existingDisk.durationMs, lyrics.durationMs)
-                            && isHigherQuality(existingDisk, lyrics)) {
-                        synchronized (lock) {
-                            memoryLru.put(lyrics.trackKey, existingDisk);
+        if (file == null) {
+            synchronized (lock) {
+                memoryLru.put(lyrics.trackKey, lyrics);
+            }
+            return;
+        }
+
+        synchronized (diskIoLock) {
+            if (file.isFile()) {
+                try {
+                    String existingRaw = readUtf8File(file);
+                    if (existingRaw != null && !existingRaw.isEmpty()) {
+                        SyncedLyrics existingDisk = SyncedLyrics.fromJson(new JSONObject(existingRaw));
+                        if (existingDisk != null
+                                && isDurationCompatible(existingDisk.durationMs, lyrics.durationMs)
+                                && isHigherQuality(existingDisk, lyrics)) {
+                            synchronized (lock) {
+                                memoryLru.put(lyrics.trackKey, existingDisk);
+                            }
+                            return;
                         }
-                        return;
                     }
+                } catch (Throwable ignored) {}
+            }
+
+            synchronized (lock) {
+                memoryLru.put(lyrics.trackKey, lyrics);
+            }
+
+            try {
+                if (!cacheDir.exists() && !cacheDir.mkdirs()) {
+                    return;
                 }
-            } catch (Throwable ignored) {}
-        }
-
-        synchronized (lock) {
-            memoryLru.put(lyrics.trackKey, lyrics);
-        }
-
-        if (file == null) return;
-        try {
-            if (!cacheDir.exists() && !cacheDir.mkdirs()) {
-                return;
-            }
-            String serialized = lyrics.toJson().toString();
-            File tmp = new File(cacheDir, file.getName() + ".tmp");
-            try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                fos.write(serialized.getBytes(StandardCharsets.UTF_8));
-                fos.flush();
-            }
-            if (!tmp.renameTo(file)) {
-                try (FileOutputStream fos = new FileOutputStream(file)) {
+                String serialized = lyrics.toJson().toString();
+                File tmp = new File(cacheDir, file.getName() + ".tmp." + Thread.currentThread().getId());
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
                     fos.write(serialized.getBytes(StandardCharsets.UTF_8));
                     fos.flush();
                 }
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-            }
-            pruneDiskCacheIfNeeded();
-        } catch (Throwable ignored) {}
+                if (!tmp.renameTo(file)) {
+                    try (FileOutputStream fos = new FileOutputStream(file)) {
+                        fos.write(serialized.getBytes(StandardCharsets.UTF_8));
+                        fos.flush();
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
+                pruneDiskCacheIfNeeded();
+            } catch (Throwable ignored) {}
+        }
     }
 
     public static boolean isDurationCompatible(long cachedDurationMs, long requestedDurationMs) {
@@ -356,7 +365,7 @@ public final class LyricsDiskCache {
             }
             File[] files = cacheDir.listFiles(file ->
                     isCacheEntryFile(file)
-                            || (file.isFile() && file.getName().endsWith(".json.tmp")
+                            || (file.isFile() && file.getName().contains(".json.tmp")
                                     && !file.getName().startsWith("offsets.json")));
             if (files != null) {
                 for (File f : files) {

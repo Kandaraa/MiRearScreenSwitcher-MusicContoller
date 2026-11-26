@@ -9,7 +9,6 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
-import android.graphics.Shader;
 import android.graphics.SweepGradient;
 import android.graphics.Typeface;
 import android.os.SystemClock;
@@ -18,6 +17,8 @@ import android.view.Choreographer;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+
+import com.tgwgroup.MiRearScreenSwitcher.BuildConfig;
 
 import java.util.Locale;
 
@@ -1115,6 +1116,7 @@ public final class KineticLyricsView extends View {
     }
 
     private void logCameraRingGeometry(String source, int viewW, int viewH) {
+        if (!BuildConfig.DEBUG) return;
         try {
             Log.d(LyricsRepository.LOG_TAG, String.format(
                     Locale.US,

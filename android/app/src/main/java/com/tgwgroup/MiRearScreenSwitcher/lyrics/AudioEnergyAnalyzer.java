@@ -26,6 +26,7 @@ public final class AudioEnergyAnalyzer {
     static final long LIVE_SIGNAL_STALE_MS = 1500L;
     static final long VISUALIZER_RETRY_COOLDOWN_MS = 60_000L;
     private static final long DEBUG_TELEMETRY_INTERVAL_MS = 250L;
+    private static final boolean VERBOSE_FFT_LOG = false;
     private static final long NO_FAILURE_SENTINEL = Long.MIN_VALUE / 2L;
     private static final float DEFAULT_SYNTHETIC_BPM = 112f;
 
@@ -313,7 +314,7 @@ public final class AudioEnergyAnalyzer {
     void onRawFftCaptured(byte[] fft, int samplingRateMhz, long nowElapsedMs) {
         if (!liveAudioEnabled) return;
         float peak = 0f;
-        if (fft != null && fft.length >= 2) {
+        if (VERBOSE_FFT_LOG && BuildConfig.DEBUG && fft != null && fft.length >= 2) {
             float dc = Math.abs((float) fft[0]);
             if (dc > peak) peak = dc;
             for (int i = 2; i + 1 < fft.length; i += 2) {
@@ -323,13 +324,12 @@ public final class AudioEnergyAnalyzer {
                 if (mag > peak) peak = mag;
             }
         }
-        latestRawPeak = peak;
-
-        boolean hasNonZero = fftProcessor.processFft(fft, samplingRateMhz, nowElapsedMs);
-        if (!hasNonZero) {
-            return;
-        }
         synchronized (liveLock) {
+            latestRawPeak = peak;
+            boolean hasNonZero = fftProcessor.processFft(fft, samplingRateMhz, nowElapsedMs);
+            if (!hasNonZero) {
+                return;
+            }
             lastNonZeroAudioMs = nowElapsedMs;
             liveTargetBass = fftProcessor.getBass();
             liveTargetMid = fftProcessor.getMid();
@@ -484,7 +484,8 @@ public final class AudioEnergyAnalyzer {
 
         writeSnapshot(out);
 
-        if (BuildConfig.DEBUG && (nowElapsedMs - lastDebugTelemetryMs) >= DEBUG_TELEMETRY_INTERVAL_MS) {
+        if (VERBOSE_FFT_LOG && BuildConfig.DEBUG
+                && (nowElapsedMs - lastDebugTelemetryMs) >= DEBUG_TELEMETRY_INTERVAL_MS) {
             lastDebugTelemetryMs = nowElapsedMs;
             int scaling = readVisualizerScalingModeSafe();
             logSafeD(String.format(
@@ -723,6 +724,7 @@ public final class AudioEnergyAnalyzer {
     }
 
     private static void logSafeD(String msg) {
+        if (!BuildConfig.DEBUG) return;
         try {
             Log.d(LOG_TAG, msg);
         } catch (Throwable ignored) {}

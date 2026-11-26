@@ -23,15 +23,19 @@ class KineticLyricsSettingsPage extends StatefulWidget {
 
 class _MoodOption {
   final String id;
-  final String label;
-  final String desc;
+  final String labelKey;
+  final String labelFallback;
+  final String descKey;
+  final String descFallback;
   final List<Color> glowColors;
   final Color shadowColor;
 
   const _MoodOption({
     required this.id,
-    required this.label,
-    required this.desc,
+    required this.labelKey,
+    required this.labelFallback,
+    required this.descKey,
+    required this.descFallback,
     required this.glowColors,
     required this.shadowColor,
   });
@@ -63,15 +67,19 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
   int _cachedTracksCount = 0;
   int _savedOffsetsCount = 0;
 
-  // Coalesced live native update queue so slider drags feel 60fps on Display 1 without backlog
+  // Coalesced live native update queue + monotonic generation to prevent slider-vs-reset races
   final Map<String, Object> _pendingNativeUpdates = <String, Object>{};
   bool _nativePushInFlight = false;
+  int _syncGeneration = 0;
 
   static const List<_MoodOption> _moodOptions = [
     _MoodOption(
       id: 'AUTO',
-      label: 'Auto',
-      desc: 'Adapts typography automatically to song cadence & album palette.',
+      labelKey: 'kv_mood_auto_label',
+      labelFallback: 'Auto',
+      descKey: 'kv_mood_auto_desc',
+      descFallback:
+          'Adapts typography automatically to song cadence & album palette.',
       glowColors: [
         Color(0xFFFF3CAC),
         Color(0xFF784BA0),
@@ -83,8 +91,11 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
     ),
     _MoodOption(
       id: 'NEON_IMPACT',
-      label: 'Neon Impact',
-      desc: 'Bold condensed punch with beat-reactive pop and electric halo.',
+      labelKey: 'kv_mood_neon_label',
+      labelFallback: 'Neon Impact',
+      descKey: 'kv_mood_neon_desc',
+      descFallback:
+          'Bold condensed punch with beat-reactive pop and electric halo.',
       glowColors: [
         Color(0xFFFF2E93),
         Color(0xFFFF6EC7),
@@ -94,8 +105,11 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
     ),
     _MoodOption(
       id: 'EDITORIAL_STAGGER',
-      label: 'Editorial',
-      desc: 'Alternating left/right serif magazine rhythm with refined motion.',
+      labelKey: 'kv_mood_editorial_label',
+      labelFallback: 'Editorial',
+      descKey: 'kv_mood_editorial_desc',
+      descFallback:
+          'Alternating left/right serif magazine rhythm with refined motion.',
       glowColors: [
         Color(0xFFF6D365),
         Color(0xFFFFF3D1),
@@ -105,8 +119,11 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
     ),
     _MoodOption(
       id: 'CYBER_PULSE',
-      label: 'Cyber Pulse',
-      desc: 'Crisp directional word-sweep fill with high-frequency accent bar.',
+      labelKey: 'kv_mood_cyber_label',
+      labelFallback: 'Cyber Pulse',
+      descKey: 'kv_mood_cyber_desc',
+      descFallback:
+          'Crisp directional word-sweep fill with high-frequency accent bar.',
       glowColors: [
         Color(0xFF00F5FF),
         Color(0xFF6366F1),
@@ -116,8 +133,11 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
     ),
     _MoodOption(
       id: 'VELVET_DRIFT',
-      label: 'Velvet Drift',
-      desc: 'Soft floating light sans typography for mellow & acoustic tracks.',
+      labelKey: 'kv_mood_velvet_label',
+      labelFallback: 'Velvet Drift',
+      descKey: 'kv_mood_velvet_desc',
+      descFallback:
+          'Soft floating light sans typography for mellow & acoustic tracks.',
       glowColors: [
         Color(0xFFC084FC),
         Color(0xFFF472B6),
@@ -128,21 +148,27 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
   ];
 
   static const List<Map<String, String>> _glowOptions = [
-    {'id': 'OFF', 'label': 'Off'},
-    {'id': 'SUBTLE', 'label': 'Subtle'},
-    {'id': 'BOLD', 'label': 'Bold'},
+    {'id': 'OFF', 'labelKey': 'kv_glow_off', 'fallback': 'Off'},
+    {'id': 'SUBTLE', 'labelKey': 'kv_glow_subtle', 'fallback': 'Subtle'},
+    {'id': 'BOLD', 'labelKey': 'kv_glow_bold', 'fallback': 'Bold'},
   ];
 
   static const List<Map<String, String>> _fetchModeOptions = [
     {
       'id': 'INSTANT_PROGRESSIVE',
-      'label': 'Instant (Fastest)',
-      'desc': 'Shows line-sync immediately, then upgrades to word-sync live.',
+      'labelKey': 'kv_fetch_instant_label',
+      'labelFallback': 'Instant (Fastest)',
+      'descKey': 'kv_fetch_instant_desc',
+      'descFallback':
+          'Shows line-sync immediately, then upgrades to word-sync live.',
     },
     {
       'id': 'WAIT_FOR_BEST',
-      'label': 'Best Word-Sync',
-      'desc': 'Waits briefly for the highest-precision word-level lyrics first.',
+      'labelKey': 'kv_fetch_best_label',
+      'labelFallback': 'Best Word-Sync',
+      'descKey': 'kv_fetch_best_desc',
+      'descFallback':
+          'Waits briefly for the highest-precision word-level lyrics first.',
     },
   ];
 
@@ -257,8 +283,12 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
   Future<void> _drainPendingNativeUpdates() async {
     if (_nativePushInFlight || _pendingNativeUpdates.isEmpty) return;
     _nativePushInFlight = true;
+    final int startGen = _syncGeneration;
     try {
       while (_pendingNativeUpdates.isNotEmpty) {
+        if (_syncGeneration != startGen) {
+          break;
+        }
         final batch = Map<String, Object>.from(_pendingNativeUpdates);
         _pendingNativeUpdates.clear();
         await _platform.invokeMethod('updateLyricsSettings', batch);
@@ -267,10 +297,14 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
       // Non-fatal if channel temporarily unavailable
     } finally {
       _nativePushInFlight = false;
+      if (_pendingNativeUpdates.isNotEmpty) {
+        _drainPendingNativeUpdates();
+      }
     }
   }
 
   Future<void> _resetCameraRings() async {
+    final int resetGen = ++_syncGeneration;
     setState(() {
       _topRingOffsetX = 0.0;
       _topRingOffsetY = 0.0;
@@ -287,10 +321,15 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
     _pendingNativeUpdates.remove('bottomRingSizeDelta');
     try {
       final dynamic raw = await _platform.invokeMethod('resetCameraRings');
-      if (mounted && raw is Map) {
+      if (mounted && raw is Map && _syncGeneration == resetGen) {
         _applyNativeMap(raw);
       }
-      _showToast('Camera ring positions reset to hardware defaults');
+      _showToast(
+        _tr(
+          'kv_rings_reset_toast',
+          'Camera ring positions reset to hardware defaults',
+        ),
+      );
     } catch (_) {}
   }
 
@@ -304,32 +343,50 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
       setState(() => _hasRecordAudioPermission = isGranted);
       if (isGranted) {
         _enqueueNativeUpdate({'liveAudioBeatEnabled': _liveAudioBeatEnabled});
-        _showToast('Live audio beat reactivity enabled');
+        _showToast(
+          _tr('kv_beat_perm_granted', 'Live audio beat reactivity enabled'),
+        );
       } else {
-        _showToast('Permission declined — using musical cadence fallback');
+        _showToast(
+          _tr(
+            'kv_beat_perm_denied',
+            'Permission declined — using musical cadence fallback',
+          ),
+        );
       }
     } catch (_) {}
   }
 
   Future<void> _confirmAndClearLyricsCache() async {
     if (_cachedTracksCount <= 0) {
-      _showToast('No cached KandaVerso songs to clear');
+      _showToast(
+        _tr('kv_toast_no_cached', 'No cached KandaVerso songs to clear'),
+      );
       return;
     }
-    final String songWord = _cachedTracksCount == 1 ? 'song' : 'songs';
+    final String dialogTitle = _cachedTracksCount == 1
+        ? _tr('kv_dialog_clear_cache_title_one', 'Clear 1 cached song?')
+        : _trFmt(
+            'kv_dialog_clear_cache_title_other',
+            'Clear {0} cached songs?',
+            [_cachedTracksCount.toString()],
+          );
     final bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-        title: Text('Clear $_cachedTracksCount cached $songWord?'),
-        content: const KandaVersoText(
-          'Removes downloaded KandaVerso lyrics from cache. Custom local overrides and your sync offsets are kept intact.',
-          style: TextStyle(fontSize: 14, color: Colors.black87),
+        title: Text(dialogTitle),
+        content: KandaVersoText(
+          _tr(
+            'kv_dialog_clear_cache_body',
+            'Removes downloaded KandaVerso lyrics from cache. Custom local overrides and your sync offsets are kept intact.',
+          ),
+          style: const TextStyle(fontSize: 14, color: Colors.black87),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogCtx).pop(false),
-            child: const Text('Cancel'),
+            child: Text(_tr('cancel', 'Cancel')),
           ),
           FilledButton(
             onPressed: () => Navigator.of(dialogCtx).pop(true),
@@ -337,7 +394,7 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
               backgroundColor: const Color(0xFFDC2626),
               foregroundColor: Colors.white,
             ),
-            child: const Text('Clear Cache'),
+            child: Text(_tr('kv_dialog_clear_cache_confirm', 'Clear Cache')),
           ),
         ],
       ),
@@ -352,29 +409,40 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
       setState(() {
         _cachedTracksCount = (remaining as num?)?.toInt() ?? 0;
       });
-      _showToast('KandaVerso lyrics cache cleared');
+      _showToast(
+        _tr('kv_toast_cache_cleared', 'KandaVerso lyrics cache cleared'),
+      );
     } catch (_) {}
   }
 
   Future<void> _confirmAndClearSavedOffsets() async {
     if (_savedOffsetsCount <= 0) {
-      _showToast('No calibrated tracks to reset');
+      _showToast(_tr('kv_toast_no_offsets', 'No calibrated tracks to reset'));
       return;
     }
-    final String trackWord = _savedOffsetsCount == 1 ? 'track' : 'tracks';
+    final String dialogTitle = _savedOffsetsCount == 1
+        ? _tr('kv_dialog_reset_offsets_title_one', 'Reset 1 calibrated track?')
+        : _trFmt(
+            'kv_dialog_reset_offsets_title_other',
+            'Reset {0} calibrated tracks?',
+            [_savedOffsetsCount.toString()],
+          );
     final bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-        title: Text('Reset $_savedOffsetsCount calibrated $trackWord?'),
-        content: const KandaVersoText(
-          'Removes all per-track manual KandaVerso swipe-to-sync offsets.',
-          style: TextStyle(fontSize: 14, color: Colors.black87),
+        title: Text(dialogTitle),
+        content: KandaVersoText(
+          _tr(
+            'kv_dialog_reset_offsets_body',
+            'Removes all per-track manual KandaVerso swipe-to-sync offsets.',
+          ),
+          style: const TextStyle(fontSize: 14, color: Colors.black87),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogCtx).pop(false),
-            child: const Text('Cancel'),
+            child: Text(_tr('cancel', 'Cancel')),
           ),
           FilledButton(
             onPressed: () => Navigator.of(dialogCtx).pop(true),
@@ -382,7 +450,9 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
               backgroundColor: const Color(0xFFDC2626),
               foregroundColor: Colors.white,
             ),
-            child: const Text('Reset Offsets'),
+            child: Text(
+              _tr('kv_dialog_reset_offsets_confirm', 'Reset Offsets'),
+            ),
           ),
         ],
       ),
@@ -397,7 +467,9 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
       setState(() {
         _savedOffsetsCount = (remaining as num?)?.toInt() ?? 0;
       });
-      _showToast('KandaVerso sync offsets reset');
+      _showToast(
+        _tr('kv_toast_offsets_reset', 'KandaVerso sync offsets reset'),
+      );
     } catch (_) {}
   }
 
@@ -440,12 +512,8 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
   }
 
   String _activeMoodDescription() {
-    for (final opt in _moodOptions) {
-      if (opt.id == _moodPreference) {
-        return opt.desc;
-      }
-    }
-    return _moodOptions.first.desc;
+    final _MoodOption opt = _activeMoodOption();
+    return _tr(opt.descKey, opt.descFallback);
   }
 
   _MoodOption _activeMoodOption() {
@@ -465,7 +533,7 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
       backgroundColor: Colors.transparent,
       builder: (_) => KandaVersoGestureGuideSheet(
         moodColors: activeMood.glowColors,
-        moodLabel: activeMood.label,
+        moodLabel: _tr(activeMood.labelKey, activeMood.labelFallback),
       ),
     );
   }
@@ -480,13 +548,24 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
     return translated == key ? fallback : translated;
   }
 
+  String _trFmt(String key, String fallback, List<String> args) {
+    String out = _tr(key, fallback);
+    for (int i = 0; i < args.length; i++) {
+      out = out.replaceAll('{$i}', args[i]);
+    }
+    return out;
+  }
+
   String _activeFetchModeDescription() {
     for (final opt in _fetchModeOptions) {
       if (opt['id'] == _fetchMode) {
-        return opt['desc'] ?? '';
+        return _tr(opt['descKey']!, opt['descFallback']!);
       }
     }
-    return _fetchModeOptions.first['desc'] ?? '';
+    return _tr(
+      _fetchModeOptions.first['descKey']!,
+      _fetchModeOptions.first['descFallback']!,
+    );
   }
 
   String _formatSignedPx(double value) {
@@ -614,22 +693,25 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
             ),
           ),
           const SizedBox(width: 12),
-          const Expanded(
+          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 KandaVersoText(
-                  'Enable KandaVerso',
-                  style: TextStyle(
+                  _tr('kv_enable_title', 'Enable KandaVerso'),
+                  style: const TextStyle(
                     fontSize: 15.5,
                     fontWeight: FontWeight.bold,
                     color: Colors.black87,
                   ),
                 ),
-                SizedBox(height: 2),
+                const SizedBox(height: 2),
                 Text(
-                  'Show rear-screen smart lyrics button & prefetch tracks',
-                  style: TextStyle(fontSize: 12, color: Colors.black54),
+                  _tr(
+                    'kv_enable_sub',
+                    'Show rear-screen smart lyrics button & prefetch tracks',
+                  ),
+                  style: const TextStyle(fontSize: 12, color: Colors.black54),
                 ),
               ],
             ),
@@ -652,13 +734,17 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
+          Row(
             children: [
-              Icon(Icons.auto_awesome_rounded, size: 19, color: Colors.black54),
-              SizedBox(width: 8),
+              const Icon(
+                Icons.auto_awesome_rounded,
+                size: 19,
+                color: Colors.black54,
+              ),
+              const SizedBox(width: 8),
               Text(
-                'Visual Mood Preset',
-                style: TextStyle(
+                _tr('kv_mood_title', 'Visual Mood Preset'),
+                style: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.bold,
                   color: Colors.black87,
@@ -734,7 +820,7 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                         ),
                         const SizedBox(width: 7),
                         Text(
-                          opt.label,
+                          _tr(opt.labelKey, opt.labelFallback),
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: selected
@@ -765,13 +851,17 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
+          Row(
             children: [
-              Icon(Icons.blur_on_rounded, size: 19, color: Colors.black54),
-              SizedBox(width: 8),
+              const Icon(
+                Icons.blur_on_rounded,
+                size: 19,
+                color: Colors.black54,
+              ),
+              const SizedBox(width: 8),
               Text(
-                'Ambient Edge Glow',
-                style: TextStyle(
+                _tr('kv_glow_title', 'Ambient Edge Glow'),
+                style: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.bold,
                   color: Colors.black87,
@@ -811,7 +901,7 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                         ),
                       ),
                       child: Text(
-                        opt['label']!,
+                        _tr(opt['labelKey']!, opt['fallback']!),
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
@@ -855,22 +945,25 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                           color: Colors.black54,
                         ),
                         const SizedBox(width: 8),
-                        const Expanded(
+                        Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'Camera Progress Rings',
-                                style: TextStyle(
+                                _tr('kv_rings_title', 'Camera Progress Rings'),
+                                style: const TextStyle(
                                   fontSize: 15,
                                   fontWeight: FontWeight.bold,
                                   color: Colors.black87,
                                 ),
                               ),
-                              SizedBox(height: 2),
+                              const SizedBox(height: 2),
                               Text(
-                                'Top ring: song progress · Bottom ring: phone volume',
-                                style: TextStyle(
+                                _tr(
+                                  'kv_rings_sub',
+                                  'Top ring: song progress · Bottom ring: phone volume',
+                                ),
+                                style: const TextStyle(
                                   fontSize: 11.5,
                                   color: Colors.black54,
                                 ),
@@ -890,8 +983,8 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                     () => _cameraRingsExpanded = !_cameraRingsExpanded,
                   ),
                   tooltip: _cameraRingsExpanded
-                      ? 'Collapse calibration'
-                      : 'Expand calibration',
+                      ? _tr('kv_rings_collapse', 'Collapse calibration')
+                      : _tr('kv_rings_expand', 'Expand calibration'),
                   visualDensity: VisualDensity.compact,
                   style: IconButton.styleFrom(
                     backgroundColor: Colors.white.withValues(alpha: 0.42),
@@ -937,12 +1030,15 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                       ),
                       const SizedBox(height: 12),
                       _buildRingSectionHeader(
-                        'Top Camera Ring (Song Progress)',
+                        _tr(
+                          'kv_rings_top_header',
+                          'Top Camera Ring (Song Progress)',
+                        ),
                         Icons.arrow_upward_rounded,
                       ),
                       const SizedBox(height: 6),
                       _buildCalibrationSlider(
-                        label: 'Horizontal (X)',
+                        label: _tr('kv_rings_axis_x', 'Horizontal (X)'),
                         value: _topRingOffsetX,
                         min: -100.0,
                         max: 100.0,
@@ -952,7 +1048,7 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                         },
                       ),
                       _buildCalibrationSlider(
-                        label: 'Vertical (Y)',
+                        label: _tr('kv_rings_axis_y', 'Vertical (Y)'),
                         value: _topRingOffsetY,
                         min: -100.0,
                         max: 100.0,
@@ -962,7 +1058,7 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                         },
                       ),
                       _buildCalibrationSlider(
-                        label: 'Size',
+                        label: _tr('kv_rings_size', 'Size'),
                         value: _topRingSizeDelta,
                         min: -60.0,
                         max: 80.0,
@@ -978,12 +1074,15 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                       ),
                       const SizedBox(height: 12),
                       _buildRingSectionHeader(
-                        'Bottom Camera Ring (Phone Volume)',
+                        _tr(
+                          'kv_rings_bottom_header',
+                          'Bottom Camera Ring (Phone Volume)',
+                        ),
                         Icons.arrow_downward_rounded,
                       ),
                       const SizedBox(height: 6),
                       _buildCalibrationSlider(
-                        label: 'Horizontal (X)',
+                        label: _tr('kv_rings_axis_x', 'Horizontal (X)'),
                         value: _bottomRingOffsetX,
                         min: -100.0,
                         max: 100.0,
@@ -993,7 +1092,7 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                         },
                       ),
                       _buildCalibrationSlider(
-                        label: 'Vertical (Y)',
+                        label: _tr('kv_rings_axis_y', 'Vertical (Y)'),
                         value: _bottomRingOffsetY,
                         min: -100.0,
                         max: 100.0,
@@ -1003,7 +1102,7 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                         },
                       ),
                       _buildCalibrationSlider(
-                        label: 'Size',
+                        label: _tr('kv_rings_size', 'Size'),
                         value: _bottomRingSizeDelta,
                         min: -60.0,
                         max: 80.0,
@@ -1018,7 +1117,9 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                         child: OutlinedButton.icon(
                           onPressed: _resetCameraRings,
                           icon: const Icon(Icons.restart_alt_rounded, size: 18),
-                          label: const Text('Reset Ring Positions'),
+                          label: Text(
+                            _tr('kv_rings_reset_btn', 'Reset Ring Positions'),
+                          ),
                           style: OutlinedButton.styleFrom(
                             foregroundColor: Colors.black87,
                             backgroundColor: Colors.white.withValues(
@@ -1171,24 +1272,34 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
         children: [
           Row(
             children: [
-              const Icon(Icons.graphic_eq_rounded, size: 19, color: Colors.black54),
+              const Icon(
+                Icons.graphic_eq_rounded,
+                size: 19,
+                color: Colors.black54,
+              ),
               const SizedBox(width: 8),
-              const Expanded(
+              Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Live Beat Reactivity',
-                      style: TextStyle(
+                      _tr('kv_beat_title', 'Live Beat Reactivity'),
+                      style: const TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.bold,
                         color: Colors.black87,
                       ),
                     ),
-                    SizedBox(height: 2),
+                    const SizedBox(height: 2),
                     Text(
-                      'Sync edge glow & typography pulse to live audio FFT',
-                      style: TextStyle(fontSize: 11.5, color: Colors.black54),
+                      _tr(
+                        'kv_beat_sub',
+                        'Sync edge glow & typography pulse to live audio FFT',
+                      ),
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: Colors.black54,
+                      ),
                     ),
                   ],
                 ),
@@ -1217,9 +1328,12 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const KandaVersoText(
-                    'Android Visualizer requires RECORD_AUDIO to analyze speaker output. If declined, KandaVerso smoothly falls back to musical cadence mode.',
-                    style: TextStyle(fontSize: 12, color: Colors.black87),
+                  KandaVersoText(
+                    _tr(
+                      'kv_beat_perm_desc',
+                      'Android Visualizer requires RECORD_AUDIO to analyze speaker output. If declined, KandaVerso smoothly falls back to musical cadence mode.',
+                    ),
+                    style: const TextStyle(fontSize: 12, color: Colors.black87),
                   ),
                   const SizedBox(height: 10),
                   SizedBox(
@@ -1227,7 +1341,9 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                     child: ElevatedButton.icon(
                       onPressed: _requestRecordAudioPermission,
                       icon: const Icon(Icons.mic_none_rounded, size: 18),
-                      label: const Text('Grant Audio Permission'),
+                      label: Text(
+                        _tr('kv_beat_perm_btn', 'Grant Audio Permission'),
+                      ),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: const Color(0xFF4F46E5),
                         foregroundColor: Colors.white,
@@ -1252,13 +1368,13 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
+          Row(
             children: [
-              Icon(Icons.speed_rounded, size: 19, color: Colors.black54),
-              SizedBox(width: 8),
+              const Icon(Icons.speed_rounded, size: 19, color: Colors.black54),
+              const SizedBox(width: 8),
               Text(
-                'Sync & Loading Speed',
-                style: TextStyle(
+                _tr('kv_sync_speed_title', 'Sync & Loading Speed'),
+                style: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.bold,
                   color: Colors.black87,
@@ -1301,7 +1417,7 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                         ),
                       ),
                       child: Text(
-                        opt['label']!,
+                        _tr(opt['labelKey']!, opt['labelFallback']!),
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           fontSize: 12.5,
@@ -1404,23 +1520,31 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
 
   Widget _buildStorageCard() {
     final String cacheBadge = _cachedTracksCount == 1
-        ? '1 song'
-        : '$_cachedTracksCount songs';
+        ? _tr('kv_badge_song_one', '1 song')
+        : _trFmt('kv_badge_song_other', '{0} songs', [
+            _cachedTracksCount.toString(),
+          ]);
     final String offsetsBadge = _savedOffsetsCount == 1
-        ? '1 calibrated'
-        : '$_savedOffsetsCount calibrated';
+        ? _tr('kv_badge_calibrated_one', '1 calibrated')
+        : _trFmt('kv_badge_calibrated_other', '{0} calibrated', [
+            _savedOffsetsCount.toString(),
+          ]);
 
     return _buildGlassCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
+          Row(
             children: [
-              Icon(Icons.library_music_rounded, size: 19, color: Colors.black54),
-              SizedBox(width: 8),
+              const Icon(
+                Icons.library_music_rounded,
+                size: 19,
+                color: Colors.black54,
+              ),
+              const SizedBox(width: 8),
               KandaVersoText(
-                'KandaVerso Library',
-                style: TextStyle(
+                _tr('kv_library_title', 'KandaVerso Library'),
+                style: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.bold,
                   color: Colors.black87,
@@ -1431,9 +1555,12 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
           const SizedBox(height: 12),
           _buildLibraryTile(
             icon: Icons.queue_music_rounded,
-            title: 'Cached Lyrics',
+            title: _tr('kv_library_cached_title', 'Cached Lyrics'),
             badgeText: cacheBadge,
-            clearTooltip: 'Clear all cached lyrics',
+            clearTooltip: _tr(
+              'kv_library_clear_cache_tooltip',
+              'Clear all cached lyrics',
+            ),
             canClear: _cachedTracksCount > 0,
             onManageTap: () => _openLibrarySheet(0),
             onClearTap: _confirmAndClearLyricsCache,
@@ -1447,9 +1574,12 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
           ),
           _buildLibraryTile(
             icon: Icons.tune_rounded,
-            title: 'Synced Tracks',
+            title: _tr('kv_library_synced_title', 'Synced Tracks'),
             badgeText: offsetsBadge,
-            clearTooltip: 'Reset all sync offsets',
+            clearTooltip: _tr(
+              'kv_library_reset_offsets_tooltip',
+              'Reset all sync offsets',
+            ),
             canClear: _savedOffsetsCount > 0,
             onManageTap: () => _openLibrarySheet(1),
             onClearTap: _confirmAndClearSavedOffsets,
@@ -1516,9 +1646,9 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                           ],
                         ),
                         const SizedBox(height: 2),
-                        const Text(
-                          'View / Manage',
-                          style: TextStyle(
+                        Text(
+                          _tr('kv_library_view_manage', 'View / Manage'),
+                          style: const TextStyle(
                             fontSize: 11.5,
                             color: Color(0xFF4F46E5),
                             fontWeight: FontWeight.w500,
@@ -1694,6 +1824,24 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
     } catch (_) {}
   }
 
+  String _tr(String key, String fallback) {
+    final AppLocalizations? loc = Localizations.of<AppLocalizations>(
+      context,
+      AppLocalizations,
+    );
+    if (loc == null) return fallback;
+    final String translated = loc.translate(key);
+    return translated == key ? fallback : translated;
+  }
+
+  String _trFmt(String key, String fallback, List<String> args) {
+    String out = _tr(key, fallback);
+    for (int i = 0; i < args.length; i++) {
+      out = out.replaceAll('{$i}', args[i]);
+    }
+    return out;
+  }
+
   String _formatSourceLabel(String raw) {
     switch (raw.toUpperCase()) {
       case 'LRC_RED':
@@ -1708,17 +1856,21 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
       case 'NETEASE':
         return 'NetEase';
       case 'CUSTOM_LOCAL':
-        return 'Local';
+        return _tr('kv_source_local', 'Local');
       default:
         return raw;
     }
   }
 
   String _formatSyncPill(int displayLeadMs) {
-    if (displayLeadMs == 0) return 'Sync 0.0s';
+    if (displayLeadMs == 0) {
+      return _tr('kv_sync_pill_zero', 'Sync 0.0s');
+    }
     final String sign = displayLeadMs > 0 ? '+' : '-';
     final double sec = displayLeadMs.abs() / 1000.0;
-    return 'Sync $sign${sec.toStringAsFixed(1)}s';
+    return _trFmt('kv_sync_pill_signed', 'Sync {0}s', [
+      '$sign${sec.toStringAsFixed(1)}',
+    ]);
   }
 
   @override
@@ -1763,10 +1915,13 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
                     padding: const EdgeInsets.fromLTRB(20, 14, 12, 10),
                     child: Row(
                       children: [
-                        const Expanded(
+                        Expanded(
                           child: KandaVersoText(
-                            'Manage KandaVerso Library',
-                            style: TextStyle(
+                            _tr(
+                              'kv_library_sheet_title',
+                              'Manage KandaVerso Library',
+                            ),
+                            style: const TextStyle(
                               fontSize: 16.5,
                               fontWeight: FontWeight.bold,
                               color: Colors.black87,
@@ -1793,12 +1948,20 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
                         children: [
                           _buildTabPill(
                             index: 0,
-                            label: 'Cached (${_cachedItems.length})',
+                            label: _trFmt(
+                              'kv_library_tab_cached',
+                              'Cached ({0})',
+                              [_cachedItems.length.toString()],
+                            ),
                           ),
                           const SizedBox(width: 4),
                           _buildTabPill(
                             index: 1,
-                            label: 'Sync Offsets (${_offsetItems.length})',
+                            label: _trFmt(
+                              'kv_library_tab_offsets',
+                              'Sync Offsets ({0})',
+                              [_offsetItems.length.toString()],
+                            ),
                           ),
                         ],
                       ),
@@ -1850,8 +2013,14 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
                                 )
                               : null,
                           hintText: _activeTab == 0
-                              ? 'Search cached songs or artists...'
-                              : 'Search synced tracks or apps...',
+                              ? _tr(
+                                  'kv_library_search_cached',
+                                  'Search cached songs or artists...',
+                                )
+                              : _tr(
+                                  'kv_library_search_offsets',
+                                  'Search synced tracks or apps...',
+                                ),
                           hintStyle: const TextStyle(
                             fontSize: 13,
                             color: Colors.black38,
@@ -1912,17 +2081,23 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
     if (_cachedItems.isEmpty) {
       return _buildEmptyState(
         icon: Icons.music_off_rounded,
-        title: 'No cached lyrics yet',
-        subtitle:
-            'Songs fetched by KandaVerso will appear here for instant offline playback.',
+        title: _tr('kv_library_empty_cached_title', 'No cached lyrics yet'),
+        subtitle: _tr(
+          'kv_library_empty_cached_sub',
+          'Songs fetched by KandaVerso will appear here for instant offline playback.',
+        ),
       );
     }
     final List<Map<String, dynamic>> filtered = _filteredCachedItems();
     if (filtered.isEmpty) {
       return _buildEmptyState(
         icon: Icons.search_off_rounded,
-        title: 'No matching songs',
-        subtitle: 'No cached lyrics match "${_searchQuery.trim()}".',
+        title: _tr('kv_library_empty_search_songs_title', 'No matching songs'),
+        subtitle: _trFmt(
+          'kv_library_empty_search_songs_sub',
+          'No cached lyrics match "{0}".',
+          [_searchQuery.trim()],
+        ),
       );
     }
     return ListView.separated(
@@ -1933,7 +2108,8 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
       itemBuilder: (ctx, i) {
         final item = filtered[i];
         final String cacheKey = (item['cacheKey'] ?? '').toString();
-        final String title = (item['title'] ?? 'Unknown').toString();
+        final String title =
+            (item['title'] ?? _tr('kv_unknown', 'Unknown')).toString();
         final String artist = (item['artist'] ?? '').toString();
         final String source = _formatSourceLabel(
           (item['source'] ?? '').toString(),
@@ -2004,7 +2180,10 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
               ),
               IconButton(
                 onPressed: () => _deleteCachedItem(cacheKey),
-                tooltip: 'Delete cached song',
+                tooltip: _tr(
+                  'kv_library_delete_cached_tooltip',
+                  'Delete cached song',
+                ),
                 icon: const Icon(
                   Icons.delete_outline_rounded,
                   size: 20,
@@ -2022,17 +2201,29 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
     if (_offsetItems.isEmpty) {
       return _buildEmptyState(
         icon: Icons.tune_rounded,
-        title: 'No calibrated tracks yet',
-        subtitle:
-            'Swipe right or left on Display 1 lyrics to calibrate and save per-track sync offsets.',
+        title: _tr(
+          'kv_library_empty_offsets_title',
+          'No calibrated tracks yet',
+        ),
+        subtitle: _tr(
+          'kv_library_empty_offsets_sub',
+          'Swipe right or left on Display 1 lyrics to calibrate and save per-track sync offsets.',
+        ),
       );
     }
     final List<Map<String, dynamic>> filtered = _filteredOffsetItems();
     if (filtered.isEmpty) {
       return _buildEmptyState(
         icon: Icons.search_off_rounded,
-        title: 'No matching tracks',
-        subtitle: 'No calibrated tracks match "${_searchQuery.trim()}".',
+        title: _tr(
+          'kv_library_empty_search_tracks_title',
+          'No matching tracks',
+        ),
+        subtitle: _trFmt(
+          'kv_library_empty_search_tracks_sub',
+          'No calibrated tracks match "{0}".',
+          [_searchQuery.trim()],
+        ),
       );
     }
     return ListView.separated(
@@ -2043,9 +2234,11 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
       itemBuilder: (ctx, i) {
         final item = filtered[i];
         final String offsetKey = (item['offsetKey'] ?? '').toString();
-        final String title = (item['displayTitle'] ?? 'Unknown Track')
-            .toString();
-        final String appLabel = (item['appLabel'] ?? 'Music').toString();
+        final String title =
+            (item['displayTitle'] ?? _tr('kv_unknown_track', 'Unknown Track'))
+                .toString();
+        final String appLabel =
+            (item['appLabel'] ?? _tr('kv_app_music', 'Music')).toString();
         final int displayLeadMs = (item['displayLeadMs'] as num?)?.toInt() ?? 0;
 
         return Container(
@@ -2093,7 +2286,10 @@ class _KandaVersoLibrarySheetState extends State<_KandaVersoLibrarySheet> {
               ),
               IconButton(
                 onPressed: () => _deleteOffsetItem(offsetKey),
-                tooltip: 'Reset track sync offset',
+                tooltip: _tr(
+                  'kv_library_reset_offset_tooltip',
+                  'Reset track sync offset',
+                ),
                 icon: const Icon(
                   Icons.restart_alt_rounded,
                   size: 20,

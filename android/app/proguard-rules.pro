@@ -39,3 +39,6 @@
 -keep class com.tgwgroup.MiRearScreenSwitcher.**Activity { *; }
 -keep class com.tgwgroup.MiRearScreenSwitcher.**Receiver { *; }
 
+# KandaVerso persisted & MethodChannel enums
+-keep enum com.tgwgroup.MiRearScreenSwitcher.lyrics.** { *; }
+
