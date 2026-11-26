@@ -11,9 +11,13 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -207,9 +211,171 @@ public final class LyricsDiskCache {
         }
     }
 
+    public static final class CacheEntrySummary {
+        public final String cacheKey;
+        public final String title;
+        public final String artist;
+        public final String source;
+        public final String syncType;
+        public final int lineCount;
+        public final long cachedAtMs;
+
+        public CacheEntrySummary(
+                String cacheKey,
+                String title,
+                String artist,
+                String source,
+                String syncType,
+                int lineCount,
+                long cachedAtMs) {
+            this.cacheKey = cacheKey != null ? cacheKey : "";
+            this.title = title != null ? title : "";
+            this.artist = artist != null ? artist : "";
+            this.source = source != null ? source : "NONE";
+            this.syncType = syncType != null ? syncType : "LINE";
+            this.lineCount = Math.max(0, lineCount);
+            this.cachedAtMs = Math.max(0L, cachedAtMs);
+        }
+    }
+
+    public int getCachedCount() {
+        try {
+            if (cacheDir == null || !cacheDir.isDirectory()) {
+                return 0;
+            }
+            File[] files = cacheDir.listFiles(LyricsDiskCache::isCacheEntryFile);
+            return files != null ? files.length : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /**
+     * Lists all cached lyrics JSON entries on disk sorted most-recent-first.
+     */
+    public List<CacheEntrySummary> listEntries() {
+        List<CacheEntrySummary> result = new ArrayList<>();
+        try {
+            if (cacheDir == null || !cacheDir.isDirectory()) {
+                return result;
+            }
+            File[] files = cacheDir.listFiles(LyricsDiskCache::isCacheEntryFile);
+            if (files == null || files.length == 0) {
+                return result;
+            }
+            for (File file : files) {
+                try {
+                    String rawJson = readUtf8File(file);
+                    if (rawJson == null || rawJson.isEmpty()) continue;
+                    SyncedLyrics parsed = SyncedLyrics.fromJson(new JSONObject(rawJson));
+                    if (parsed == null) continue;
+                    String fileName = file.getName();
+                    String stem = fileName.endsWith(".json")
+                            ? fileName.substring(0, fileName.length() - 5)
+                            : fileName;
+                    String entryKey = !parsed.trackKey.isEmpty() ? parsed.trackKey : stem;
+                    String title = !parsed.title.isEmpty()
+                            ? parsed.title
+                            : LyricsOffsetStore.formatDisplayTitleFromTrackKey(entryKey);
+                    result.add(new CacheEntrySummary(
+                            entryKey,
+                            title,
+                            parsed.artist,
+                            parsed.source.name(),
+                            parsed.syncLevel.name(),
+                            parsed.lines.size(),
+                            file.lastModified()));
+                } catch (Throwable ignored) {}
+            }
+            Collections.sort(result, (a, b) -> Long.compare(b.cachedAtMs, a.cachedAtMs));
+        } catch (Throwable ignored) {}
+        return result;
+    }
+
+    /**
+     * Deletes a single cached track (by canonical trackKey or md5 filename stem) from both
+     * memory LRU and disk cache, returning the updated cached track count.
+     */
+    public int deleteEntry(String cacheKey) {
+        if (cacheKey == null || cacheKey.trim().isEmpty()) {
+            return getCachedCount();
+        }
+        String key = cacheKey.trim();
+        String hashed = md5Hex(key);
+
+        synchronized (lock) {
+            memoryLru.remove(key);
+            Iterator<Map.Entry<String, SyncedLyrics>> it = memoryLru.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, SyncedLyrics> e = it.next();
+                if (key.equals(md5Hex(e.getKey()))) {
+                    it.remove();
+                }
+            }
+        }
+        negativeCacheExpiryMs.remove(key);
+
+        try {
+            if (cacheDir != null && cacheDir.isDirectory()) {
+                File byHash = getCacheFile(key);
+                if (byHash != null && byHash.isFile() && isCacheEntryFile(byHash)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    byHash.delete();
+                }
+                if (!key.contains("/") && !key.contains("\\") && !"offsets".equals(key)) {
+                    File direct = new File(cacheDir, key.endsWith(".json") ? key : (key + ".json"));
+                    if (direct.isFile() && isCacheEntryFile(direct)) {
+                        //noinspection ResultOfMethodCallIgnored
+                        direct.delete();
+                    }
+                }
+                if (hashed != null && !hashed.isEmpty()) {
+                    File tmp = new File(cacheDir, hashed + ".json.tmp");
+                    if (tmp.isFile()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tmp.delete();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return getCachedCount();
+    }
+
+    /**
+     * Clears in-memory LRU, negative cache, and all cached song JSON files on disk,
+     * strictly preserving {@code offsets.json} and the {@code custom/} overrides directory.
+     */
+    public void clearAll() {
+        synchronized (lock) {
+            memoryLru.clear();
+        }
+        negativeCacheExpiryMs.clear();
+        try {
+            if (cacheDir == null || !cacheDir.isDirectory()) {
+                return;
+            }
+            File[] files = cacheDir.listFiles(file ->
+                    isCacheEntryFile(file)
+                            || (file.isFile() && file.getName().endsWith(".json.tmp")
+                                    && !file.getName().startsWith("offsets.json")));
+            if (files != null) {
+                for (File f : files) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean isCacheEntryFile(File file) {
+        if (file == null || !file.isFile()) return false;
+        String name = file.getName();
+        return name.endsWith(".json") && !"offsets.json".equals(name);
+    }
+
     private void pruneDiskCacheIfNeeded() {
         try {
-            File[] files = cacheDir.listFiles((dir, name) -> name.endsWith(".json"));
+            File[] files = cacheDir.listFiles(LyricsDiskCache::isCacheEntryFile);
             if (files == null || files.length <= DISK_CACHE_MAX_FILES) {
                 return;
             }

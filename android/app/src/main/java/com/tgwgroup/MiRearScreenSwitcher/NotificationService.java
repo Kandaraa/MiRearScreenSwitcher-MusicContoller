@@ -1916,7 +1916,11 @@ public class NotificationService extends NotificationListenerService {
             final String artist,
             final String album,
             final long durationMs) {
-        if (!smartMediaEnabled || title == null || title.trim().isEmpty() || "Unknown".equals(title)) {
+        if (!smartMediaEnabled
+                || !com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.isLyricsEnabled(this)
+                || title == null
+                || title.trim().isEmpty()
+                || "Unknown".equals(title)) {
             return;
         }
         final com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsTrackSanitizer.SanitizedTrack sanitized =
@@ -1947,10 +1951,17 @@ public class NotificationService extends NotificationListenerService {
         }
         pendingLyricsPrefetchRunnable = () -> {
             pendingLyricsPrefetchRunnable = null;
-            if (!smartMediaEnabled) return;
+            if (!smartMediaEnabled
+                    || !com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.isLyricsEnabled(
+                            NotificationService.this)) {
+                return;
+            }
             if (canonicalKey.equals(lastPrefetchedLyricsTrackKey)) return;
             lastPrefetchedLyricsTrackKey = canonicalKey;
             try {
+                com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository.FetchMode fetchMode =
+                        com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.getFetchMode(
+                                NotificationService.this);
                 com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
                         .getInstance(NotificationService.this)
                         .fetchLyricsAsync(
@@ -1958,7 +1969,7 @@ public class NotificationService extends NotificationListenerService {
                                 artist,
                                 album,
                                 durationMs,
-                                com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository.FetchMode.INSTANT_PROGRESSIVE,
+                                fetchMode,
                                 (trackKey, lyrics, isFinal) -> {
                                     // Non-invasive prefetch: LyricsRepository handles caching & MRSS_Lyrics logging
                                 });

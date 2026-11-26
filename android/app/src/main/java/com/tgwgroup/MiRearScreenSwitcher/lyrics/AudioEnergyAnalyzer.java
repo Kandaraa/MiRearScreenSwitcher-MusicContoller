@@ -7,6 +7,10 @@ import android.media.audiofx.Visualizer;
 import android.os.SystemClock;
 import android.util.Log;
 
+import com.tgwgroup.MiRearScreenSwitcher.BuildConfig;
+
+import java.util.Locale;
+
 /**
  * Real-time zero-allocation audio energy & beat analyzer wrapping Android {@link Visualizer}
  * (session 0) with an automatic silence/offload watchdog and Lyrics-Cadence synthetic fallback.
@@ -21,6 +25,7 @@ public final class AudioEnergyAnalyzer {
     private static final int MAX_CAPTURE_RATE_MHZ = 20_000; // 20 Hz
     static final long LIVE_SIGNAL_STALE_MS = 1500L;
     static final long VISUALIZER_RETRY_COOLDOWN_MS = 60_000L;
+    private static final long DEBUG_TELEMETRY_INTERVAL_MS = 250L;
     private static final long NO_FAILURE_SENTINEL = Long.MIN_VALUE / 2L;
     private static final float DEFAULT_SYNTHETIC_BPM = 112f;
 
@@ -32,6 +37,10 @@ public final class AudioEnergyAnalyzer {
         boolean isEnabled();
         boolean setEnabled(boolean enabled);
         void release();
+
+        default int getScalingMode() {
+            return -1;
+        }
     }
 
     interface VisualizerFactory {
@@ -66,6 +75,8 @@ public final class AudioEnergyAnalyzer {
     private float liveTargetBpm = DEFAULT_SYNTHETIC_BPM;
     private float pendingLiveBeatImpulse = 0f;
     private long lastNonZeroAudioMs = -10_000L;
+    private volatile float latestRawPeak = 0f;
+    private long lastDebugTelemetryMs = -10_000L;
 
     // UI-frame smoothed state (zero allocations in updateFrame / readSnapshot)
     private float curBass = 0f;
@@ -290,6 +301,8 @@ public final class AudioEnergyAnalyzer {
         lastActiveWordIdx = -1;
         lastSyntheticBeatTick = -1L;
         cachedLyricsRef = null;
+        latestRawPeak = 0f;
+        lastDebugTelemetryMs = -10_000L;
         currentSnapshot.reset();
     }
 
@@ -299,6 +312,19 @@ public final class AudioEnergyAnalyzer {
      */
     void onRawFftCaptured(byte[] fft, int samplingRateMhz, long nowElapsedMs) {
         if (!liveAudioEnabled) return;
+        float peak = 0f;
+        if (fft != null && fft.length >= 2) {
+            float dc = Math.abs((float) fft[0]);
+            if (dc > peak) peak = dc;
+            for (int i = 2; i + 1 < fft.length; i += 2) {
+                float re = fft[i];
+                float im = fft[i + 1];
+                float mag = (float) Math.sqrt(re * re + im * im);
+                if (mag > peak) peak = mag;
+            }
+        }
+        latestRawPeak = peak;
+
         boolean hasNonZero = fftProcessor.processFft(fft, samplingRateMhz, nowElapsedMs);
         if (!hasNonZero) {
             return;
@@ -457,6 +483,32 @@ public final class AudioEnergyAnalyzer {
         curBpm = clampRange(curBpm, 60f, 180f);
 
         writeSnapshot(out);
+
+        if (BuildConfig.DEBUG && (nowElapsedMs - lastDebugTelemetryMs) >= DEBUG_TELEMETRY_INTERVAL_MS) {
+            lastDebugTelemetryMs = nowElapsedMs;
+            int scaling = readVisualizerScalingModeSafe();
+            logSafeD(String.format(
+                    Locale.US,
+                    "mode=%s rawPeak=%.2f bass=%.2f mid=%.2f rms=%.2f beat=%.2f scaling=%d",
+                    curUsingLiveAudio ? "LIVE" : "CADENCE",
+                    latestRawPeak,
+                    curBass,
+                    curMid,
+                    curOverall,
+                    curBeatImpulse,
+                    scaling));
+        }
+    }
+
+    private int readVisualizerScalingModeSafe() {
+        synchronized (liveLock) {
+            if (visualizerHandle == null) return -1;
+            try {
+                return visualizerHandle.getScalingMode();
+            } catch (Throwable ignored) {
+                return -1;
+            }
+        }
     }
 
     /**
@@ -556,8 +608,21 @@ public final class AudioEnergyAnalyzer {
             int maxRate = Visualizer.getMaxCaptureRate();
             int captureRate = Math.min(Math.max(maxRate, 1000), MAX_CAPTURE_RATE_MHZ);
             v.setDataCaptureListener(listener, captureRate, false, true);
+            try {
+                int scalingStatus = v.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED);
+                if (scalingStatus != Visualizer.SUCCESS) {
+                    logSafeW("Visualizer setScalingMode(NORMALIZED) returned status=" + scalingStatus);
+                }
+            } catch (Throwable t) {
+                logSafeW("Visualizer setScalingMode(NORMALIZED) failed: " + t.getMessage());
+            }
             v.setEnabled(true);
-            logSafeD("Visualizer(0) started: captureSize=" + captureSize + " rateMhz=" + captureRate);
+            int actualScaling = -1;
+            try {
+                actualScaling = v.getScalingMode();
+            } catch (Throwable ignored) {}
+            logSafeD("Visualizer(0) started: captureSize=" + captureSize
+                    + " rateMhz=" + captureRate + " scaling=" + actualScaling);
             return new VisualizerHandle() {
                 @Override
                 public boolean isEnabled() {
@@ -575,6 +640,15 @@ public final class AudioEnergyAnalyzer {
                         return true;
                     } catch (Throwable ignored) {
                         return false;
+                    }
+                }
+
+                @Override
+                public int getScalingMode() {
+                    try {
+                        return v.getScalingMode();
+                    } catch (Throwable ignored) {
+                        return -1;
                     }
                 }
 
@@ -620,6 +694,7 @@ public final class AudioEnergyAnalyzer {
         liveTargetBpm = DEFAULT_SYNTHETIC_BPM;
         pendingLiveBeatImpulse = 0f;
         lastNonZeroAudioMs = -10_000L;
+        latestRawPeak = 0f;
         fftProcessor.reset();
     }
 

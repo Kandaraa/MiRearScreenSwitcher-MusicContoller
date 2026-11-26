@@ -1,9 +1,14 @@
 package com.tgwgroup.MiRearScreenSwitcher.lyrics;
 
+import android.content.SharedPreferences;
+
 import org.junit.Test;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
@@ -316,5 +321,252 @@ public class KineticLyricsLayoutEngineTest {
         // Seek pill formatting
         assertEquals("« 01:18 / 03:26", KineticLyricsLayoutEngine.formatSeekPillText(78_000L, 206_000L, -1));
         assertEquals("02:05 / 03:26 »", KineticLyricsLayoutEngine.formatSeekPillText(125_000L, 206_000L, 1));
+    }
+
+    @Test
+    public void testLyricsPreferencesParsingCameraRingClampingAndMirroring() {
+        // 1. Enum & preference parsing with case-insensitivity and safe defaults
+        assertEquals(LyricsMoodClassifier.MoodPreference.AUTO, LyricsPreferences.parseMoodPreference(null));
+        assertEquals(LyricsMoodClassifier.MoodPreference.AUTO, LyricsPreferences.parseMoodPreference("invalid"));
+        assertEquals(LyricsMoodClassifier.MoodPreference.CYBER_PULSE,
+                LyricsPreferences.parseMoodPreference("cyber_pulse"));
+        assertEquals(LyricsMoodClassifier.MoodPreference.VELVET_DRIFT,
+                LyricsPreferences.parseMoodPreference("VELVET_DRIFT"));
+
+        assertEquals(LyricsPreferences.EdgeGlowStyle.BOLD, LyricsPreferences.parseEdgeGlowStyle(null));
+        assertEquals(LyricsPreferences.EdgeGlowStyle.BOLD, LyricsPreferences.parseEdgeGlowStyle("unknown"));
+        assertEquals(LyricsPreferences.EdgeGlowStyle.OFF, LyricsPreferences.parseEdgeGlowStyle("off"));
+        assertEquals(LyricsPreferences.EdgeGlowStyle.SUBTLE, LyricsPreferences.parseEdgeGlowStyle("Subtle"));
+
+        assertEquals(LyricsRepository.FetchMode.INSTANT_PROGRESSIVE, LyricsPreferences.parseFetchMode(null));
+        assertEquals(LyricsRepository.FetchMode.WAIT_FOR_BEST,
+                LyricsPreferences.parseFetchMode("WAIT_FOR_BEST"));
+
+        // 2. Offset & sizeDelta clamping (including NaN/Infinity guards)
+        assertEquals(-100f, LyricsPreferences.clampRingOffset(-250f), 0.001f);
+        assertEquals(100f, LyricsPreferences.clampRingOffset(180f), 0.001f);
+        assertEquals(0f, LyricsPreferences.clampRingOffset(Float.NaN), 0.001f);
+        assertEquals(-60f, LyricsPreferences.clampRingSizeDelta(-120f), 0.001f);
+        assertEquals(80f, LyricsPreferences.clampRingSizeDelta(150f), 0.001f);
+        assertEquals(0f, LyricsPreferences.clampRingSizeDelta(Float.POSITIVE_INFINITY), 0.001f);
+
+        // 3. Horizontal mirroring when Display 1 is rotated 180 degrees (cameraOnLeft == false)
+        assertEquals(24f, LyricsPreferences.effectiveRingOffsetX(24f, true), 0.001f);
+        assertEquals(-24f, LyricsPreferences.effectiveRingOffsetX(24f, false), 0.001f);
+        assertEquals(100f, LyricsPreferences.effectiveRingOffsetX(-140f, false), 0.001f);
+
+        // 4. Full manual [-60, +80] px radius expansion without choking, safe minimum radius 24px
+        assertEquals(210f, LyricsPreferences.applyRingSizeDelta(130f, 80f), 0.001f);
+        assertEquals(70f, LyricsPreferences.applyRingSizeDelta(130f, -60f), 0.001f);
+        assertEquals(24f, LyricsPreferences.applyRingSizeDelta(50f, -60f), 0.001f);
+
+        // 5. Snapshot clamps independent top & bottom rings properly
+        LyricsPreferences.Snapshot snap = new LyricsPreferences.Snapshot(
+                true,
+                LyricsMoodClassifier.MoodPreference.NEON_IMPACT,
+                LyricsPreferences.EdgeGlowStyle.SUBTLE,
+                false,
+                LyricsRepository.FetchMode.WAIT_FOR_BEST,
+                true,
+                150f, -140f, 95f,
+                -25f, 18f, -75f);
+        assertEquals(100f, snap.topRingOffsetX, 0.001f);
+        assertEquals(-100f, snap.topRingOffsetY, 0.001f);
+        assertEquals(80f, snap.topRingSizeDelta, 0.001f);
+        assertEquals(-25f, snap.bottomRingOffsetX, 0.001f);
+        assertEquals(18f, snap.bottomRingOffsetY, 0.001f);
+        assertEquals(-60f, snap.bottomRingSizeDelta, 0.001f);
+        assertTrue(LyricsPreferences.isLyricsPrefKey(LyricsPreferences.KEY_TOP_RING_SIZE_DELTA));
+        assertTrue(LyricsPreferences.isLyricsPrefKey(LyricsPreferences.KEY_BOTTOM_RING_OFFSET_Y));
+        assertFalse(LyricsPreferences.isLyricsPrefKey("unrelated_key"));
+    }
+
+    @Test
+    public void testCameraRingsV2OneTimeMigrationPreservesSubsequentEdits() {
+        InMemoryPrefs prefs = new InMemoryPrefs();
+        // Simulate pre-v2 manual calibration values saved on device
+        prefs.edit()
+                .putFloat(LyricsPreferences.KEY_TOP_RING_OFFSET_X, 0f)
+                .putFloat(LyricsPreferences.KEY_TOP_RING_OFFSET_Y, 8f)
+                .putFloat(LyricsPreferences.KEY_TOP_RING_SIZE_DELTA, 6f)
+                .putFloat(LyricsPreferences.KEY_BOTTOM_RING_OFFSET_X, 1f)
+                .putFloat(LyricsPreferences.KEY_BOTTOM_RING_OFFSET_Y, -11f)
+                .putFloat(LyricsPreferences.KEY_BOTTOM_RING_SIZE_DELTA, 6f)
+                .apply();
+
+        // First load runs one-time migration: resets all 6 values to 0f and marks v2 flag true
+        LyricsPreferences.Snapshot migrated = LyricsPreferences.load(prefs);
+        assertTrue(prefs.getBoolean(LyricsPreferences.KEY_CAMERA_RINGS_V2_MIGRATED, false));
+        assertEquals(0f, migrated.topRingOffsetX, 0.001f);
+        assertEquals(0f, migrated.topRingOffsetY, 0.001f);
+        assertEquals(0f, migrated.topRingSizeDelta, 0.001f);
+        assertEquals(0f, migrated.bottomRingOffsetX, 0.001f);
+        assertEquals(0f, migrated.bottomRingOffsetY, 0.001f);
+        assertEquals(0f, migrated.bottomRingSizeDelta, 0.001f);
+
+        // Subsequent user edits must NOT be wiped on future loads
+        Map<String, Object> userUpdates = new HashMap<>();
+        userUpdates.put("topRingOffsetY", -3.0);
+        userUpdates.put("bottomRingSizeDelta", 4.0);
+        LyricsPreferences.updateFromMap(prefs, userUpdates);
+
+        LyricsPreferences.Snapshot afterEdit = LyricsPreferences.load(prefs);
+        assertEquals(-3f, afterEdit.topRingOffsetY, 0.001f);
+        assertEquals(4f, afterEdit.bottomRingSizeDelta, 0.001f);
+    }
+
+    @Test
+    public void testBottomFooterResolvedTitleFormattingWithAndWithoutAttribution() {
+        assertEquals("", KineticLyricsView.formatFooterText(null));
+
+        SyncedLyrics withLrcRedAttr = new SyncedLyrics(
+                "gipsy kings|bamboleo", "Bamboléo", "Gipsy Kings", "", 205_000L,
+                SyncedLyrics.SyncLevel.WORD, SyncedLyrics.SourceProvider.LRC_RED, false,
+                Collections.emptyList(), "US1234567890", "lrc.red");
+        assertEquals("Bamboléo · lrc.red", KineticLyricsView.formatFooterText(withLrcRedAttr));
+
+        SyncedLyrics shortWithoutAttr = new SyncedLyrics(
+                "stromae|papaoutai", "Papaoutai", "Stromae", "", 232_000L,
+                SyncedLyrics.SyncLevel.LINE, SyncedLyrics.SourceProvider.LRCLIB, false,
+                Collections.emptyList(), "", "");
+        assertEquals("Papaoutai — Stromae", KineticLyricsView.formatFooterText(shortWithoutAttr));
+
+        SyncedLyrics longWithoutAttr = new SyncedLyrics(
+                "long|title", "A Very Long Resolved Song Title From Provider", "Some Long Artist Name", "", 232_000L,
+                SyncedLyrics.SyncLevel.LINE, SyncedLyrics.SourceProvider.KUGOU, false,
+                Collections.emptyList(), "", "");
+        assertEquals("A Very Long Resolved Song Title From Provider",
+                KineticLyricsView.formatFooterText(longWithoutAttr));
+    }
+
+    private static final class InMemoryPrefs implements SharedPreferences {
+        private final Map<String, Object> data = new HashMap<>();
+
+        @Override
+        public Map<String, ?> getAll() {
+            return new HashMap<>(data);
+        }
+
+        @Override
+        public String getString(String key, String defValue) {
+            Object v = data.get(key);
+            return (v instanceof String) ? (String) v : defValue;
+        }
+
+        @SuppressWarnings("unchecked")
+        @Override
+        public Set<String> getStringSet(String key, Set<String> defValues) {
+            Object v = data.get(key);
+            return (v instanceof Set) ? (Set<String>) v : defValues;
+        }
+
+        @Override
+        public int getInt(String key, int defValue) {
+            Object v = data.get(key);
+            return (v instanceof Integer) ? (Integer) v : defValue;
+        }
+
+        @Override
+        public long getLong(String key, long defValue) {
+            Object v = data.get(key);
+            return (v instanceof Long) ? (Long) v : defValue;
+        }
+
+        @Override
+        public float getFloat(String key, float defValue) {
+            Object v = data.get(key);
+            return (v instanceof Float) ? (Float) v : defValue;
+        }
+
+        @Override
+        public boolean getBoolean(String key, boolean defValue) {
+            Object v = data.get(key);
+            return (v instanceof Boolean) ? (Boolean) v : defValue;
+        }
+
+        @Override
+        public boolean contains(String key) {
+            return data.containsKey(key);
+        }
+
+        @Override
+        public Editor edit() {
+            return new Editor() {
+                private final Map<String, Object> pending = new HashMap<>();
+                private boolean clear = false;
+
+                @Override
+                public Editor putString(String key, String value) {
+                    pending.put(key, value);
+                    return this;
+                }
+
+                @Override
+                public Editor putStringSet(String key, Set<String> values) {
+                    pending.put(key, values);
+                    return this;
+                }
+
+                @Override
+                public Editor putInt(String key, int value) {
+                    pending.put(key, value);
+                    return this;
+                }
+
+                @Override
+                public Editor putLong(String key, long value) {
+                    pending.put(key, value);
+                    return this;
+                }
+
+                @Override
+                public Editor putFloat(String key, float value) {
+                    pending.put(key, value);
+                    return this;
+                }
+
+                @Override
+                public Editor putBoolean(String key, boolean value) {
+                    pending.put(key, value);
+                    return this;
+                }
+
+                @Override
+                public Editor remove(String key) {
+                    pending.put(key, null);
+                    return this;
+                }
+
+                @Override
+                public Editor clear() {
+                    clear = true;
+                    return this;
+                }
+
+                @Override
+                public boolean commit() {
+                    apply();
+                    return true;
+                }
+
+                @Override
+                public void apply() {
+                    if (clear) data.clear();
+                    for (Map.Entry<String, Object> e : pending.entrySet()) {
+                        if (e.getValue() == null) {
+                            data.remove(e.getKey());
+                        } else {
+                            data.put(e.getKey(), e.getValue());
+                        }
+                    }
+                }
+            };
+        }
+
+        @Override
+        public void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener) {}
+
+        @Override
+        public void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener) {}
     }
 }

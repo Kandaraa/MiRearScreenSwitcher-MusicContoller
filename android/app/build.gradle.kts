@@ -37,6 +37,7 @@ android {
     // Shizuku需要
     buildFeatures {
         aidl = true
+        buildConfig = true
     }
     
     lint {

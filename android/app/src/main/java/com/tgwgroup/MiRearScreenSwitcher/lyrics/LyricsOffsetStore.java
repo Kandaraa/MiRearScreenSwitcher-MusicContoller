@@ -147,6 +147,206 @@ public final class LyricsOffsetStore {
         getInstance(ctx).save(trackKey, packageName, playerDurationMs, offsetMs, userCalibrated);
     }
 
+    public static final class OffsetEntrySummary {
+        public final String offsetKey;
+        public final String trackKey;
+        public final String displayTitle;
+        public final String packageName;
+        public final String appLabel;
+        public final long offsetMs;
+        public final long displayLeadMs;
+        public final long updatedAtMs;
+
+        public OffsetEntrySummary(
+                String offsetKey,
+                String trackKey,
+                String displayTitle,
+                String packageName,
+                String appLabel,
+                long offsetMs,
+                long updatedAtMs) {
+            this.offsetKey = offsetKey != null ? offsetKey : "";
+            this.trackKey = trackKey != null ? trackKey : "";
+            this.displayTitle = displayTitle != null ? displayTitle : "";
+            this.packageName = packageName != null ? packageName : "";
+            this.appLabel = appLabel != null ? appLabel : "Music";
+            this.offsetMs = offsetMs;
+            this.displayLeadMs = -offsetMs;
+            this.updatedAtMs = Math.max(0L, updatedAtMs);
+        }
+    }
+
+    public static int getSavedCount(Context ctx) {
+        return getInstance(ctx).getSavedCount();
+    }
+
+    public static int clearAll(Context ctx) {
+        return getInstance(ctx).clearAll();
+    }
+
+    public static List<OffsetEntrySummary> listEntries(Context ctx) {
+        return getInstance(ctx).listEntries();
+    }
+
+    public static int deleteEntry(Context ctx, String offsetKey) {
+        return getInstance(ctx).deleteEntry(offsetKey);
+    }
+
+    public int getSavedCount() {
+        synchronized (lock) {
+            ensureLoadedLocked();
+            return records.size();
+        }
+    }
+
+    /**
+     * Lists all calibrated track offsets sorted most-recent-first.
+     */
+    public List<OffsetEntrySummary> listEntries() {
+        List<OffsetEntrySummary> result = new ArrayList<>();
+        synchronized (lock) {
+            ensureLoadedLocked();
+            for (Map.Entry<String, SavedRecord> entry : records.entrySet()) {
+                String key = entry.getKey();
+                SavedRecord rec = entry.getValue();
+                if (key == null || rec == null) continue;
+                ParsedOffsetKey parsed = parseOffsetKey(key);
+                result.add(new OffsetEntrySummary(
+                        key,
+                        parsed.trackKey,
+                        formatDisplayTitleFromTrackKey(parsed.trackKey),
+                        parsed.packageName,
+                        formatFriendlyAppLabel(parsed.packageName),
+                        rec.offsetMs,
+                        rec.lastUsedMs));
+            }
+        }
+        Collections.sort(result, (a, b) -> Long.compare(b.updatedAtMs, a.updatedAtMs));
+        return result;
+    }
+
+    /**
+     * Removes a single saved sync offset by {@code offsetKey} and persists changes to disk.
+     */
+    public int deleteEntry(String offsetKey) {
+        synchronized (lock) {
+            ensureLoadedLocked();
+            if (offsetKey != null && records.remove(offsetKey) != null) {
+                if (records.isEmpty()) {
+                    try {
+                        if (storageFile != null && storageFile.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            storageFile.delete();
+                        }
+                    } catch (Throwable ignored) {}
+                } else {
+                    persistLocked();
+                }
+            }
+            return records.size();
+        }
+    }
+
+    private static final class ParsedOffsetKey {
+        final String trackKey;
+        final String packageName;
+
+        ParsedOffsetKey(String trackKey, String packageName) {
+            this.trackKey = trackKey;
+            this.packageName = packageName;
+        }
+    }
+
+    private static ParsedOffsetKey parseOffsetKey(String offsetKey) {
+        // Format: "<artist>|<title>|<packageName>|<roundedSec>" (trackKey itself may contain '|')
+        int lastSep = offsetKey.lastIndexOf('|');
+        if (lastSep <= 0) {
+            return new ParsedOffsetKey(offsetKey, "");
+        }
+        int prevSep = offsetKey.lastIndexOf('|', lastSep - 1);
+        if (prevSep <= 0) {
+            return new ParsedOffsetKey(offsetKey.substring(0, lastSep), "");
+        }
+        String trackKey = offsetKey.substring(0, prevSep);
+        String pkg = offsetKey.substring(prevSep + 1, lastSep);
+        return new ParsedOffsetKey(trackKey, pkg);
+    }
+
+    public static String formatDisplayTitleFromTrackKey(String trackKey) {
+        if (trackKey == null || trackKey.trim().isEmpty()) {
+            return "Unknown Track";
+        }
+        String raw = trackKey.trim();
+        int sep = raw.indexOf('|');
+        if (sep < 0) {
+            return prettifyKeySegment(raw);
+        }
+        String artistPart = prettifyKeySegment(raw.substring(0, sep));
+        String titlePart = prettifyKeySegment(raw.substring(sep + 1));
+        if (!titlePart.isEmpty() && !artistPart.isEmpty()) {
+            return titlePart + " — " + artistPart;
+        }
+        return !titlePart.isEmpty() ? titlePart : (!artistPart.isEmpty() ? artistPart : raw);
+    }
+
+    private static String prettifyKeySegment(String segment) {
+        if (segment == null) return "";
+        String trimmed = segment.trim();
+        if (trimmed.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(trimmed.length());
+        boolean capNext = true;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (Character.isWhitespace(c) || c == '-' || c == '(' || c == '[') {
+                sb.append(c);
+                capNext = true;
+            } else if (capNext && Character.isLowerCase(c)) {
+                sb.append(Character.toTitleCase(c));
+                capNext = false;
+            } else {
+                sb.append(c);
+                capNext = false;
+            }
+        }
+        return sb.toString();
+    }
+
+    public static String formatFriendlyAppLabel(String packageName) {
+        if (packageName == null || packageName.trim().isEmpty()) {
+            return "Music";
+        }
+        String pkg = packageName.trim().toLowerCase(Locale.ROOT);
+        if (pkg.contains("youtube.music") || pkg.contains("youtubemusic")) return "YT Music";
+        if (pkg.contains("youtube") || pkg.contains("vanced") || pkg.contains("revanced")) return "YouTube";
+        if (pkg.contains("spotify")) return "Spotify";
+        if (pkg.contains("apple.android.music")) return "Apple Music";
+        if (pkg.contains("soundcloud")) return "SoundCloud";
+        if (pkg.contains("deezer")) return "Deezer";
+        if (pkg.contains("tidal")) return "TIDAL";
+        if (pkg.contains("netease.cloudmusic")) return "NetEase";
+        if (pkg.contains("qqmusic")) return "QQ Music";
+        if (pkg.contains("miui.player") || pkg.contains("xiaomi.music")) return "Mi Music";
+        if (pkg.contains("tiktok") || pkg.contains("musically")) return "TikTok";
+        if (pkg.contains("chrome") || pkg.contains("firefox") || pkg.contains("brave")) return "Browser";
+        int lastDot = pkg.lastIndexOf('.');
+        String tail = (lastDot >= 0 && lastDot + 1 < pkg.length()) ? pkg.substring(lastDot + 1) : pkg;
+        return prettifyKeySegment(tail);
+    }
+
+    public int clearAll() {
+        synchronized (lock) {
+            loaded = true;
+            records.clear();
+            try {
+                if (storageFile != null && storageFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    storageFile.delete();
+                }
+            } catch (Throwable ignored) {}
+            return records.size();
+        }
+    }
+
     public OffsetResolution resolve(
             String trackKey,
             String packageName,

@@ -224,6 +224,23 @@ public final class LyricsRepository {
         return cache.get(track.trackKey, durationMs);
     }
 
+    public int getCachedTracksCount() {
+        return cache.getCachedCount();
+    }
+
+    public int clearLyricsCache() {
+        cache.clearAll();
+        return cache.getCachedCount();
+    }
+
+    public List<LyricsDiskCache.CacheEntrySummary> listCachedTracks() {
+        return cache.listEntries();
+    }
+
+    public int deleteCachedTrack(String cacheKey) {
+        return cache.deleteEntry(cacheKey);
+    }
+
     public long fetchLyricsAsync(
             final String rawTitle,
             final String rawArtist,

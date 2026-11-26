@@ -22,6 +22,8 @@ import 'dart:typed_data';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'l10n/app_localizations.dart';
+import 'kandaverso_brand_text.dart';
+import 'kinetic_lyrics_settings_page.dart';
 import 'rear_media_widget.dart';
 
 void main() {
@@ -2884,6 +2886,99 @@ class _HomePageState extends State<HomePage> {
 
                   const SizedBox(height: 20),
                 ],
+
+                // KandaVerso Settings Card (follows Rear Media Shade toggle state)
+                IgnorePointer(
+                  ignoring: !(_notificationEnabled && _smartMediaEnabled),
+                  child: AnimatedOpacity(
+                    duration: const Duration(milliseconds: 200),
+                    opacity: (_notificationEnabled && _smartMediaEnabled)
+                        ? 1.0
+                        : 0.42,
+                    child: CustomPaint(
+                      painter: _SquircleBorderPainter(
+                        radius: _SquircleRadii.large,
+                        color: Colors.white.withValues(alpha: 0.5),
+                        strokeWidth: 1.5,
+                      ),
+                      child: ClipPath(
+                        clipper: _SquircleClipper(
+                          cornerRadius: _SquircleRadii.large,
+                        ),
+                        child: BackdropFilter(
+                          filter: ImageFilter.blur(sigmaX: 0, sigmaY: 0),
+                          child: Material(
+                            color: Colors.transparent,
+                            child: InkWell(
+                              onTap: (_notificationEnabled && _smartMediaEnabled)
+                                  ? () {
+                                      Navigator.push(
+                                        context,
+                                        MaterialPageRoute(
+                                          builder: (context) =>
+                                              const KineticLyricsSettingsPage(),
+                                        ),
+                                      );
+                                    }
+                                  : null,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 20,
+                                  vertical: 16,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.25),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          KandaVersoText(
+                                            AppLocalizations.of(
+                                              context,
+                                            ).translate('kinetic_lyrics_title'),
+                                            style: const TextStyle(
+                                              fontSize: 16.5,
+                                              fontWeight: FontWeight.w800,
+                                              color: Colors.black87,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            AppLocalizations.of(
+                                              context,
+                                            ).translate(
+                                              'kinetic_lyrics_subtitle',
+                                            ),
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              color: Colors.black54,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    const Icon(
+                                      Icons.chevron_right_rounded,
+                                      color: Colors.black54,
+                                      size: 24,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+                const SizedBox(height: 20),
 
                 // 使用教程 - 可点击跳转到酷安帖子
                 CustomPaint(

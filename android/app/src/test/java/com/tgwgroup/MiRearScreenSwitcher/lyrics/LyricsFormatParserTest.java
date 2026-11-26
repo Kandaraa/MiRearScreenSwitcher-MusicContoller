@@ -13,6 +13,7 @@ import java.util.zip.Deflater;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -866,5 +867,152 @@ public class LyricsFormatParserTest {
                 requestedKey, normalized.trackKey);
         assertEquals("EG1234567890", normalized.isrc);
         assertEquals("lrc.red", normalized.attribution);
+    }
+
+    @Test
+    public void testDiskCacheCountAndClearPreservesOffsetsAndCustom() throws Exception {
+        File tmpDir = new File(System.getProperty("java.io.tmpdir"),
+                "mrss_cache_clear_test_" + System.nanoTime());
+        assertTrue(tmpDir.mkdirs());
+        tmpDir.deleteOnExit();
+
+        // Simulate offsets.json and custom/ override inside the same mrss_lyrics folder
+        File offsetsFile = new File(tmpDir, "offsets.json");
+        offsetsFile.deleteOnExit();
+        LyricsOffsetStore offsetStore = new LyricsOffsetStore(offsetsFile);
+        offsetStore.save("artist|song", "com.google.android.youtube", 200_000L, 3500L, true);
+        assertTrue(offsetsFile.isFile());
+
+        File customDir = new File(tmpDir, "custom");
+        assertTrue(customDir.mkdirs());
+        customDir.deleteOnExit();
+        File customLrc = new File(customDir, "custom_track.lrc");
+        customLrc.deleteOnExit();
+        assertTrue(customLrc.createNewFile());
+
+        LyricsDiskCache cache = new LyricsDiskCache(tmpDir);
+        assertEquals("offsets.json must NOT be counted as a cached song", 0, cache.getCachedCount());
+
+        SyncedLyrics s1 = LyricsFormatParser.parseLrc(
+                "[00:01.00]Line one\n", 180_000L, "a|s1", "S1", "A", "", SyncedLyrics.SourceProvider.LRCLIB);
+        SyncedLyrics s2 = LyricsFormatParser.parseLrc(
+                "[00:02.00]Line two\n", 190_000L, "b|s2", "S2", "B", "", SyncedLyrics.SourceProvider.LRCLIB);
+        assertNotNull(s1);
+        assertNotNull(s2);
+        cache.put(s1);
+        cache.put(s2);
+        assertEquals(2, cache.getCachedCount());
+
+        cache.clearAll();
+        assertEquals(0, cache.getCachedCount());
+        assertNull(cache.get("a|s1", 180_000L));
+        assertNull(cache.get("b|s2", 190_000L));
+        assertTrue("clearAll must preserve offsets.json", offsetsFile.isFile());
+        assertTrue("clearAll must preserve custom/ overrides", customLrc.isFile());
+    }
+
+    @Test
+    public void testOffsetStoreCountAndClearAll() {
+        File tmpDir = new File(System.getProperty("java.io.tmpdir"),
+                "mrss_offsets_clear_test_" + System.nanoTime());
+        assertTrue(tmpDir.mkdirs());
+        tmpDir.deleteOnExit();
+        File offsetFile = new File(tmpDir, "offsets.json");
+        offsetFile.deleteOnExit();
+
+        LyricsOffsetStore store = new LyricsOffsetStore(offsetFile);
+        assertEquals(0, store.getSavedCount());
+
+        store.save("artist1|song1", "com.google.android.youtube", 210_000L, 4000L, true);
+        store.save("artist2|song2", "com.spotify.music", 180_000L, -1500L, true);
+        assertEquals(2, store.getSavedCount());
+
+        // Reload from disk to confirm count persists
+        LyricsOffsetStore reloaded = new LyricsOffsetStore(offsetFile);
+        assertEquals(2, reloaded.getSavedCount());
+
+        int remaining = reloaded.clearAll();
+        assertEquals(0, remaining);
+        assertEquals(0, reloaded.getSavedCount());
+        assertFalse("clearAll should delete offsets.json from disk", offsetFile.exists());
+    }
+
+    @Test
+    public void testDiskCacheListEntriesAndSingleDelete() throws Exception {
+        File tmpDir = new File(System.getProperty("java.io.tmpdir"),
+                "mrss_cache_list_del_" + System.nanoTime());
+        assertTrue(tmpDir.mkdirs());
+        tmpDir.deleteOnExit();
+
+        LyricsDiskCache cache = new LyricsDiskCache(tmpDir);
+        SyncedLyrics songA = LyricsFormatParser.parseLrc(
+                "[00:01.00]Hello A\n[00:04.00]Second A\n", 180_000L,
+                "gipsy kings|bamboleo", "Bamboléo", "Gipsy Kings", "",
+                SyncedLyrics.SourceProvider.LRC_RED);
+        SyncedLyrics songB = LyricsFormatParser.parseLrc(
+                "[00:02.00]Hello B\n", 200_000L,
+                "stromae|papaoutai", "Papaoutai", "Stromae", "",
+                SyncedLyrics.SourceProvider.LRCLIB);
+        assertNotNull(songA);
+        assertNotNull(songB);
+        cache.put(songA);
+        // Ensure distinct lastModified ordering so songB is newest
+        File fileA = new File(tmpDir, LyricsDiskCache.md5Hex(songA.trackKey) + ".json");
+        //noinspection ResultOfMethodCallIgnored
+        fileA.setLastModified(System.currentTimeMillis() - 10_000L);
+        cache.put(songB);
+
+        List<LyricsDiskCache.CacheEntrySummary> entries = cache.listEntries();
+        assertEquals(2, entries.size());
+        assertEquals("Papaoutai", entries.get(0).title);
+        assertEquals("Stromae", entries.get(0).artist);
+        assertEquals("LRCLIB", entries.get(0).source);
+        assertEquals("LINE", entries.get(0).syncType);
+        assertEquals(1, entries.get(0).lineCount);
+
+        assertEquals("Bamboléo", entries.get(1).title);
+        assertEquals("Gipsy Kings", entries.get(1).artist);
+        assertEquals("LRC_RED", entries.get(1).source);
+        assertEquals(2, entries.get(1).lineCount);
+
+        int remaining = cache.deleteEntry(entries.get(0).cacheKey);
+        assertEquals(1, remaining);
+        assertNull(cache.get("stromae|papaoutai", 200_000L));
+        assertNotNull(cache.get("gipsy kings|bamboleo", 180_000L));
+    }
+
+    @Test
+    public void testOffsetStoreListEntriesAndSingleDelete() throws Exception {
+        File tmpDir = new File(System.getProperty("java.io.tmpdir"),
+                "mrss_offset_list_del_" + System.nanoTime());
+        assertTrue(tmpDir.mkdirs());
+        tmpDir.deleteOnExit();
+        File offsetFile = new File(tmpDir, "offsets.json");
+        offsetFile.deleteOnExit();
+
+        LyricsOffsetStore store = new LyricsOffsetStore(offsetFile);
+        // Negative offsetMs (-12500) => Display 1 shows "Sync +12.5s" (displayLeadMs = +12500)
+        store.save("gipsy kings|bamboleo", "com.google.android.youtube", 215_000L, -12_500L, true);
+        Thread.sleep(15L);
+        // Positive offsetMs (+3000) => Display 1 shows "Sync -3.0s" (displayLeadMs = -3000)
+        store.save("stromae|papaoutai", "com.spotify.music", 232_000L, 3_000L, true);
+
+        List<LyricsOffsetStore.OffsetEntrySummary> list = store.listEntries();
+        assertEquals(2, list.size());
+        assertEquals("Spotify", list.get(0).appLabel);
+        assertEquals("Papaoutai — Stromae", list.get(0).displayTitle);
+        assertEquals(3_000L, list.get(0).offsetMs);
+        assertEquals(-3_000L, list.get(0).displayLeadMs);
+
+        assertEquals("YouTube", list.get(1).appLabel);
+        assertEquals("Bamboleo — Gipsy Kings", list.get(1).displayTitle);
+        assertEquals(-12_500L, list.get(1).offsetMs);
+        assertEquals(12_500L, list.get(1).displayLeadMs);
+
+        int remaining = store.deleteEntry(list.get(0).offsetKey);
+        assertEquals(1, remaining);
+        List<LyricsOffsetStore.OffsetEntrySummary> afterReload = new LyricsOffsetStore(offsetFile).listEntries();
+        assertEquals(1, afterReload.size());
+        assertEquals("YouTube", afterReload.get(0).appLabel);
     }
 }

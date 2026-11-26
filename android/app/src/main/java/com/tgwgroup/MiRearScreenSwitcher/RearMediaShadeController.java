@@ -4,7 +4,12 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.database.ContentObserver;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -21,11 +26,13 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.hardware.display.DisplayManager;
+import android.media.AudioManager;
 import android.media.session.PlaybackState;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -55,6 +62,7 @@ import com.tgwgroup.MiRearScreenSwitcher.lyrics.KineticLyricsView;
 import com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsColorPalette;
 import com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore;
 import com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPaletteExtractor;
+import com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences;
 import com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository;
 import com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsTrackSanitizer;
 import com.tgwgroup.MiRearScreenSwitcher.lyrics.SyncedLyrics;
@@ -273,6 +281,10 @@ public class RearMediaShadeController {
     });
     private DisplayManager displayManager;
     private DisplayManager.DisplayListener rearDisplayListener;
+    private AudioManager audioManager;
+    private ContentObserver volumeContentObserver;
+    private BroadcastReceiver volumeBroadcastReceiver;
+    private boolean volumeReceiverRegistered = false;
     private FrameLayout lyricsLayer;
     private KineticLyricsView kineticLyricsView;
     private ImageView lyricsToggleButton;
@@ -286,6 +298,15 @@ public class RearMediaShadeController {
     private long activeLyricsFetchSeq = 0L;
     private Bitmap lastPaletteBitmap = null;
     private int lastPaletteAccent = 0;
+    private SharedPreferences lyricsSharedPrefs;
+    private LyricsPreferences.Snapshot lyricsPrefs = LyricsPreferences.Snapshot.defaults();
+    private final SharedPreferences.OnSharedPreferenceChangeListener lyricsPrefsListener =
+            (sharedPreferences, key) -> {
+                if (destroyed) return;
+                if (key == null || LyricsPreferences.isLyricsPrefKey(key)) {
+                    mainHandler.post(this::applyLyricsPreferencesLive);
+                }
+            };
 
     // Timers
     private final Runnable activeIdleToAodRunnable = this::transitionToAod;
@@ -326,6 +347,10 @@ public class RearMediaShadeController {
         loadAlbumBlurFromPrefs();
         refreshGeometry(null);
         buildViews();
+        registerLyricsPreferencesListener();
+        applyLyricsPreferencesLive();
+        registerVolumeObserver();
+        syncMediaVolumeToLyricsView();
         registerRearDisplayListener();
     }
 
@@ -548,6 +573,8 @@ public class RearMediaShadeController {
         loadAlbumBlurFromPrefs();
         applyBlurEffect(bgArtA);
         applyBlurEffect(bgArtB);
+        applyLyricsPreferencesLive();
+        syncMediaVolumeToLyricsView();
         refreshGeometry(null);
         if (latestState != null) {
             bindMediaState(latestState, false);
@@ -572,6 +599,8 @@ public class RearMediaShadeController {
     public void destroy() {
         destroyed = true;
         cancelAllTimers();
+        unregisterLyricsPreferencesListener();
+        unregisterVolumeObserver();
         unregisterRearDisplayListener();
         if (kineticLyricsView != null) {
             kineticLyricsView.stopRendering();
@@ -721,10 +750,9 @@ public class RearMediaShadeController {
         if (lyricsCloseButton != null) {
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) lyricsCloseButton.getLayoutParams();
             if (lp != null) {
-                // 44dp touch target centered on the top-right safe inset (clear of camera cutout)
-                int visualInset = dp(8);
-                lp.topMargin = Math.max(dp(4), TOP_SAFE_PADDING_PX - visualInset);
-                lp.rightMargin = Math.max(dp(4), rightPad - visualInset);
+                // Tucked closely into Display 1's top-right corner with a generous 44dp invisible touch zone
+                lp.topMargin = dp(2);
+                lp.rightMargin = cameraOnLeft ? dp(6) : Math.max(dp(6), rightPad - dp(12));
                 lyricsCloseButton.setLayoutParams(lp);
             }
         }
@@ -1109,19 +1137,15 @@ public class RearMediaShadeController {
         lyricsLayer.addView(kineticLyricsView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Elevated 44dp top-right X button (sole exit trigger from Lyrics Mode; never blocks canvas swipes)
+        // Elevated 44dp borderless top-right X button (14dp sleek minimalist glyph; sole exit from Lyrics Mode)
         lyricsCloseButton = new ImageView(activity);
         lyricsCloseButton.setImageDrawable(new CloseIconDrawable(density));
         lyricsCloseButton.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         lyricsCloseButton.setPadding(dp(15), dp(15), dp(15), dp(15));
+        lyricsCloseButton.setBackground(null);
         lyricsCloseButton.setClickable(true);
         lyricsCloseButton.setElevation(dp(8));
         lyricsCloseButton.setContentDescription("Back to controls");
-        GradientDrawable closeBtnBg = new GradientDrawable();
-        closeBtnBg.setShape(GradientDrawable.OVAL);
-        closeBtnBg.setColor(0x2EFFFFFF);
-        closeBtnBg.setStroke(1, 0x4DFFFFFF);
-        lyricsCloseButton.setBackground(new InsetDrawable(closeBtnBg, dp(8)));
         lyricsCloseButton.setOnClickListener(v -> {
             animateButtonTap(v);
             exitLyricsMode(true);
@@ -1230,8 +1254,60 @@ public class RearMediaShadeController {
         }
     }
 
+    private void registerLyricsPreferencesListener() {
+        try {
+            lyricsSharedPrefs = LyricsPreferences.getPrefs(activity);
+            lyricsSharedPrefs.registerOnSharedPreferenceChangeListener(lyricsPrefsListener);
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterLyricsPreferencesListener() {
+        try {
+            if (lyricsSharedPrefs != null) {
+                lyricsSharedPrefs.unregisterOnSharedPreferenceChangeListener(lyricsPrefsListener);
+            }
+        } catch (Throwable ignored) {}
+        lyricsSharedPrefs = null;
+    }
+
+    private void applyLyricsPreferencesLive() {
+        if (destroyed) return;
+        LyricsPreferences.Snapshot next = LyricsPreferences.load(activity);
+        lyricsPrefs = next;
+
+        audioEnergyAnalyzer.setLiveAudioEnabled(activity, next.liveAudioBeatEnabled);
+
+        if (kineticLyricsView != null) {
+            kineticLyricsView.setMoodPreference(next.moodPreference);
+            kineticLyricsView.setEdgeGlowStyle(next.edgeGlowStyle);
+            kineticLyricsView.setCameraRingConfig(
+                    next.cameraRingsEnabled,
+                    next.topRingOffsetX,
+                    next.topRingOffsetY,
+                    next.topRingSizeDelta,
+                    next.bottomRingOffsetX,
+                    next.bottomRingOffsetY,
+                    next.bottomRingSizeDelta);
+        }
+
+        if (lyricsToggleButton != null) {
+            lyricsToggleButton.setVisibility(next.lyricsEnabled ? View.VISIBLE : View.GONE);
+            if (!next.lyricsEnabled && safeContentContainer != null) {
+                safeContentContainer.setTouchDelegate(null);
+            } else {
+                updateLyricsToggleTouchDelegate();
+            }
+        }
+
+        if (!next.lyricsEnabled && lyricsModeActive) {
+            exitLyricsMode(true);
+        } else if (next.lyricsEnabled && currentMedia != null) {
+            refreshLyricsAvailabilityForTrack(currentMedia);
+        }
+    }
+
     private void refreshLyricsAvailabilityForTrack(MediaState media) {
-        if (destroyed || media == null) return;
+        if (destroyed || media == null || !lyricsPrefs.lyricsEnabled) return;
         final LyricsTrackSanitizer.SanitizedTrack sanitized =
                 LyricsTrackSanitizer.sanitize(media.title, media.artist, media.album);
         final String trackKey = sanitized.trackKey;
@@ -1259,7 +1335,7 @@ public class RearMediaShadeController {
                 media.artist,
                 media.album,
                 media.durationMs,
-                LyricsRepository.FetchMode.INSTANT_PROGRESSIVE,
+                lyricsPrefs.fetchMode,
                 (resolvedKey, resolvedLyrics, isFinal) -> mainHandler.post(() -> {
                     if (destroyed || !trackKey.equals(lastAvailabilityTrackKey)) {
                         return;
@@ -1516,7 +1592,8 @@ public class RearMediaShadeController {
     }
 
     public void enterLyricsMode() {
-        if (destroyed || mode != Mode.ACTIVE || lyricsModeActive || lyricsLayer == null || kineticLyricsView == null) {
+        if (destroyed || !lyricsPrefs.lyricsEnabled || mode != Mode.ACTIVE
+                || lyricsModeActive || lyricsLayer == null || kineticLyricsView == null) {
             return;
         }
         lyricsModeActive = true;
@@ -1550,6 +1627,7 @@ public class RearMediaShadeController {
                 .start();
 
         syncCurrentTrackToLyricsView(true);
+        syncMediaVolumeToLyricsView();
         resumeLyricsEngineIfVisible();
     }
 
@@ -1688,7 +1766,7 @@ public class RearMediaShadeController {
                 media.artist,
                 media.album,
                 media.durationMs,
-                LyricsRepository.FetchMode.INSTANT_PROGRESSIVE,
+                lyricsPrefs.fetchMode,
                 (resolvedKey, resolvedLyrics, isFinal) -> mainHandler.post(() -> {
                     if (destroyed || kineticLyricsView == null || !trackKey.equals(lastLyricsTrackKey)) {
                         return;
@@ -1809,14 +1887,86 @@ public class RearMediaShadeController {
         rearDisplayListener = null;
     }
 
+    private void registerVolumeObserver() {
+        try {
+            audioManager = (AudioManager) activity.getSystemService(Context.AUDIO_SERVICE);
+        } catch (Throwable ignored) {}
+        try {
+            volumeContentObserver = new ContentObserver(mainHandler) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    syncMediaVolumeToLyricsView();
+                }
+            };
+            activity.getContentResolver().registerContentObserver(
+                    Settings.System.CONTENT_URI, true, volumeContentObserver);
+        } catch (Throwable ignored) {}
+        try {
+            volumeBroadcastReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    syncMediaVolumeToLyricsView();
+                }
+            };
+            IntentFilter filter = new IntentFilter("android.media.VOLUME_CHANGED_ACTION");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                activity.registerReceiver(volumeBroadcastReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                activity.registerReceiver(volumeBroadcastReceiver, filter);
+            }
+            volumeReceiverRegistered = true;
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterVolumeObserver() {
+        try {
+            if (volumeContentObserver != null) {
+                activity.getContentResolver().unregisterContentObserver(volumeContentObserver);
+            }
+        } catch (Throwable ignored) {}
+        volumeContentObserver = null;
+        try {
+            if (volumeReceiverRegistered && volumeBroadcastReceiver != null) {
+                activity.unregisterReceiver(volumeBroadcastReceiver);
+            }
+        } catch (Throwable ignored) {}
+        volumeReceiverRegistered = false;
+        volumeBroadcastReceiver = null;
+    }
+
+    private void syncMediaVolumeToLyricsView() {
+        if (destroyed || kineticLyricsView == null) return;
+        try {
+            AudioManager am = audioManager != null
+                    ? audioManager
+                    : (AudioManager) activity.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            float level = (max > 0) ? ((float) cur / (float) max) : 0f;
+            kineticLyricsView.setVolumeLevel(level);
+        } catch (Throwable ignored) {}
+    }
+
     private static final class CloseIconDrawable extends Drawable {
+        private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final float shadowOffsetY;
 
         CloseIconDrawable(float density) {
-            paint.setColor(0xD9FFFFFF);
+            float stroke = Math.max(1.35f, 1.55f * density);
+            this.shadowOffsetY = 0.8f * density;
+
+            shadowPaint.setColor(0x18000000);
+            shadowPaint.setStyle(Paint.Style.STROKE);
+            shadowPaint.setStrokeCap(Paint.Cap.ROUND);
+            shadowPaint.setStrokeWidth(stroke + 1.2f * density);
+
+            // 17% opacity translucent white (0x2B = 43 / 255)
+            paint.setColor(0x2BFFFFFF);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeCap(Paint.Cap.ROUND);
-            paint.setStrokeWidth(Math.max(1.5f, 1.8f * density));
+            paint.setStrokeWidth(stroke);
         }
 
         @Override
@@ -1825,15 +1975,22 @@ public class RearMediaShadeController {
             float w = b.width();
             float h = b.height();
             if (w <= 0f || h <= 0f) return;
-            float padX = w * 0.22f;
-            float padY = h * 0.22f;
-            canvas.drawLine(b.left + padX, b.top + padY, b.right - padX, b.bottom - padY, paint);
-            canvas.drawLine(b.right - padX, b.top + padY, b.left + padX, b.bottom - padY, paint);
+            float padX = w * 0.14f;
+            float padY = h * 0.14f;
+            float l = b.left + padX;
+            float t = b.top + padY;
+            float r = b.right - padX;
+            float bt = b.bottom - padY;
+            canvas.drawLine(l, t + shadowOffsetY, r, bt + shadowOffsetY, shadowPaint);
+            canvas.drawLine(r, t + shadowOffsetY, l, bt + shadowOffsetY, shadowPaint);
+            canvas.drawLine(l, t, r, bt, paint);
+            canvas.drawLine(r, t, l, bt, paint);
         }
 
         @Override
         public void setAlpha(int alpha) {
             paint.setAlpha(alpha);
+            shadowPaint.setAlpha(Math.round(alpha * 0.4f));
         }
 
         @Override

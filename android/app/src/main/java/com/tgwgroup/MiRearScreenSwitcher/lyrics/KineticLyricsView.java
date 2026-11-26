@@ -53,6 +53,14 @@ public final class KineticLyricsView extends View {
     static final float CAMERA_RING_HALO_STROKE_DP = 11.5f;
     static final float CAMERA_RING_CUTOUT_PAD_PX = 28f;
 
+    // Hardware-verified Xiaomi 17 Pro (904x572) perfected base calibration baked into 0px slider defaults
+    static final float CAMERA_TOP_DEFAULT_DX_PX = 0f;
+    static final float CAMERA_TOP_DEFAULT_DY_PX = 8f;
+    static final float CAMERA_TOP_DEFAULT_DR_PX = 6f;
+    static final float CAMERA_BOTTOM_DEFAULT_DX_PX = 1f;
+    static final float CAMERA_BOTTOM_DEFAULT_DY_PX = -11f;
+    static final float CAMERA_BOTTOM_DEFAULT_DR_PX = 6f;
+
     public interface OnSyncOffsetChangedListener {
         void onSyncOffsetCommitted(long newOffsetMs);
     }
@@ -130,6 +138,14 @@ public final class KineticLyricsView extends View {
     private Rect systemTopLensRect = null;
     private Rect systemBottomLensRect = null;
     private boolean cameraRingsValid = false;
+    private boolean cameraRingsEnabled = true;
+    private float topRingOffsetX = 0f;
+    private float topRingOffsetY = 0f;
+    private float topRingSizeDelta = 0f;
+    private float bottomRingOffsetX = 0f;
+    private float bottomRingOffsetY = 0f;
+    private float bottomRingSizeDelta = 0f;
+    private LyricsPreferences.EdgeGlowStyle edgeGlowStyle = LyricsPreferences.EdgeGlowStyle.BOLD;
     private float ringClearanceLeftPx = 0f;
     private float ringClearanceRightInsetPx = 0f;
     private float cornerRadiusPx;
@@ -148,6 +164,9 @@ public final class KineticLyricsView extends View {
     private String fallbackTitleLine1 = "";
     private String fallbackTitleLine2 = "";
     private int cachedFallbackTitleWidth = -1;
+    private String rawFooterText = "";
+    private String cachedEllipsizedFooterText = "";
+    private int cachedFooterWidth = -1;
     private boolean isLoading = false;
 
     // Cached sync/seek pill text, visibility timer, and touch gesture state
@@ -181,6 +200,8 @@ public final class KineticLyricsView extends View {
     private long lastUpdateElapsedMs = 0L;
     private float playbackSpeed = 1.0f;
     private boolean isPlaying = false;
+    private float targetVolumeLevel = 0.5f;
+    private float displayedVolumeLevel = 0.5f;
 
     // Cached layout invalidation keys
     private int cachedActiveLineIdx = -2;
@@ -248,7 +269,8 @@ public final class KineticLyricsView extends View {
                     && (nowMs - playPauseFlashAtMs) < PLAY_PAUSE_FLASH_DURATION_MS;
             boolean stillDecaying = frameSnapshot.overall > PAUSED_IDLE_ENERGY_EPSILON
                     || frameSnapshot.beatImpulse > PAUSED_IDLE_ENERGY_EPSILON
-                    || frameState.lineTransition < 0.999f;
+                    || frameState.lineTransition < 0.999f
+                    || Math.abs(targetVolumeLevel - displayedVolumeLevel) > 0.002f;
 
             if (isPlaying || isLoading || stillDecaying || pillAnimating || flashAnimating) {
                 postNextChoreographerFrame();
@@ -401,6 +423,9 @@ public final class KineticLyricsView extends View {
         this.lastFormattedManualOffsetMs = Long.MIN_VALUE;
         this.isScrubbingSync = false;
         this.isLoading = false;
+        this.rawFooterText = formatFooterText(lyrics);
+        this.cachedFooterWidth = -1;
+        this.cachedEllipsizedFooterText = "";
         layoutEngine.resetTiming();
         invalidateCachedLayouts();
 
@@ -477,11 +502,57 @@ public final class KineticLyricsView extends View {
         invalidate();
     }
 
+    /**
+     * Updates the live phone media volume fraction (0.0 .. 1.0) rendered by the bottom camera ring.
+     */
+    public void setVolumeLevel(float level01) {
+        float clamped = clamp01(level01);
+        if (Math.abs(clamped - targetVolumeLevel) < 0.001f) {
+            return;
+        }
+        targetVolumeLevel = clamped;
+        if (renderingRequested && isAttachedToWindow() && getVisibility() == VISIBLE) {
+            postNextChoreographerFrame();
+        } else {
+            displayedVolumeLevel = clamped;
+        }
+        invalidate();
+    }
+
     public void setMoodPreference(LyricsMoodClassifier.MoodPreference preference) {
         moodClassifier.setPreference(preference);
         activeMood = moodClassifier.getCurrentMood();
         applyMoodTypography(activeMood);
         invalidateCachedLayouts();
+        invalidate();
+    }
+
+    public void setEdgeGlowStyle(LyricsPreferences.EdgeGlowStyle style) {
+        LyricsPreferences.EdgeGlowStyle next =
+                (style != null) ? style : LyricsPreferences.EdgeGlowStyle.BOLD;
+        if (this.edgeGlowStyle == next) {
+            return;
+        }
+        this.edgeGlowStyle = next;
+        invalidate();
+    }
+
+    public void setCameraRingConfig(
+            boolean enabled,
+            float topOffsetX,
+            float topOffsetY,
+            float topSizeDelta,
+            float bottomOffsetX,
+            float bottomOffsetY,
+            float bottomSizeDelta) {
+        this.cameraRingsEnabled = enabled;
+        this.topRingOffsetX = LyricsPreferences.clampRingOffset(topOffsetX);
+        this.topRingOffsetY = LyricsPreferences.clampRingOffset(topOffsetY);
+        this.topRingSizeDelta = LyricsPreferences.clampRingSizeDelta(topSizeDelta);
+        this.bottomRingOffsetX = LyricsPreferences.clampRingOffset(bottomOffsetX);
+        this.bottomRingOffsetY = LyricsPreferences.clampRingOffset(bottomOffsetY);
+        this.bottomRingSizeDelta = LyricsPreferences.clampRingSizeDelta(bottomSizeDelta);
+        recomputeCameraRingRects(getWidth(), getHeight());
         invalidate();
     }
 
@@ -839,6 +910,15 @@ public final class KineticLyricsView extends View {
         // Advance perimeter gradient rotation smoothly
         float degPerSec = 14f + frameSnapshot.overall * 36f + frameSnapshot.beatImpulse * 28f;
         glowRotationDeg = (glowRotationDeg + degPerSec * (dtMs / 1000f)) % 360f;
+
+        // Smoothly interpolate bottom camera ring toward live phone media volume
+        float volDiff = targetVolumeLevel - displayedVolumeLevel;
+        if (Math.abs(volDiff) <= 0.002f) {
+            displayedVolumeLevel = targetVolumeLevel;
+        } else {
+            float volAlpha = Math.min(1f, dtMs / 90f);
+            displayedVolumeLevel += volDiff * volAlpha;
+        }
     }
 
     // =========================================================================
@@ -882,9 +962,12 @@ public final class KineticLyricsView extends View {
             }
         }
 
-        // 4. Subtle bottom attribution credit (e.g. "lrc.red")
-        if (lyrics != null && !lyrics.attribution.isEmpty()) {
-            canvas.drawText(lyrics.attribution, safeCenterX, safeBottom - dp(2f), attributionPaint);
+        // 4. Subtle bottom grey footer (resolved algorithm title + optional provider attribution)
+        if (!rawFooterText.isEmpty()) {
+            ensureEllipsizedFooter(Math.max(dp(40f), safeWidth - dp(12f)));
+            if (!cachedEllipsizedFooterText.isEmpty()) {
+                canvas.drawText(cachedEllipsizedFooterText, safeCenterX, safeBottom - dp(2f), attributionPaint);
+            }
         }
 
         // 5. Top transient pill (active Hold-Seek time preview OR Sync offset pill)
@@ -900,13 +983,15 @@ public final class KineticLyricsView extends View {
     }
 
     private void drawDualCameraProgressRings(Canvas canvas) {
-        if (!cameraRingsValid) return;
+        if (!cameraRingsEnabled || !cameraRingsValid) return;
         long effDur = resolveEffectiveDurationMs();
         boolean hasDuration = effDur > 0L;
-        float sweepDeg = hasDuration ? (360f * frameState.songProgress) : 0f;
+        float songSweepDeg = hasDuration ? (360f * frameState.songProgress) : 0f;
+        float volumeSweepDeg = 360f * clamp01(displayedVolumeLevel);
 
-        drawSingleCameraRing(canvas, topCameraRingRect, palette.primaryColor, sweepDeg, hasDuration);
-        drawSingleCameraRing(canvas, bottomCameraRingRect, palette.secondaryColor, sweepDeg, hasDuration);
+        // Top camera ring tracks live song progress; bottom camera ring tracks phone media volume
+        drawSingleCameraRing(canvas, topCameraRingRect, palette.primaryColor, songSweepDeg, hasDuration);
+        drawSingleCameraRing(canvas, bottomCameraRingRect, palette.secondaryColor, volumeSweepDeg, true);
     }
 
     private void drawSingleCameraRing(
@@ -936,18 +1021,39 @@ public final class KineticLyricsView extends View {
         }
 
         float strokePx = dp(CAMERA_RING_STROKE_DP);
+        float bakedTopDx = LyricsPreferences.effectiveRingOffsetX(CAMERA_TOP_DEFAULT_DX_PX, cameraOnLeft);
+        float bakedBotDx = LyricsPreferences.effectiveRingOffsetX(CAMERA_BOTTOM_DEFAULT_DX_PX, cameraOnLeft);
+        float effTopDx = LyricsPreferences.effectiveRingOffsetX(topRingOffsetX, cameraOnLeft);
+        float effBotDx = LyricsPreferences.effectiveRingOffsetX(bottomRingOffsetX, cameraOnLeft);
 
         if (systemTopLensRect != null && systemBottomLensRect != null) {
-            float topCx = systemTopLensRect.exactCenterX();
-            float topCy = systemTopLensRect.exactCenterY() + CAMERA_TOP_LENS_CUTOUT_Y_SHIFT_PX;
-            float botCx = systemBottomLensRect.exactCenterX();
-            float botCy = systemBottomLensRect.exactCenterY() + CAMERA_BOTTOM_LENS_CUTOUT_Y_SHIFT_PX;
-            float halfLensCenterSpacing = (float) Math.hypot(botCx - topCx, botCy - topCy) * 0.5f;
+            float topBaseCx = systemTopLensRect.exactCenterX();
+            float topBaseCy = systemTopLensRect.exactCenterY() + CAMERA_TOP_LENS_CUTOUT_Y_SHIFT_PX;
+            float botBaseCx = systemBottomLensRect.exactCenterX();
+            float botBaseCy = systemBottomLensRect.exactCenterY() + CAMERA_BOTTOM_LENS_CUTOUT_Y_SHIFT_PX;
+            float halfLensCenterSpacing = (float) Math.hypot(botBaseCx - topBaseCx, botBaseCy - topBaseCy) * 0.5f;
 
-            setRingRectFromLensBounds(
-                    systemTopLensRect, topCx, topCy, w, h, halfLensCenterSpacing, strokePx, topCameraRingRect);
-            setRingRectFromLensBounds(
-                    systemBottomLensRect, botCx, botCy, w, h, halfLensCenterSpacing, strokePx, bottomCameraRingRect);
+            float topBaseR = computeBaseLensRadius(
+                    systemTopLensRect, topBaseCx, topBaseCy, w, h, halfLensCenterSpacing, strokePx)
+                    + CAMERA_TOP_DEFAULT_DR_PX;
+            float botBaseR = computeBaseLensRadius(
+                    systemBottomLensRect, botBaseCx, botBaseCy, w, h, halfLensCenterSpacing, strokePx)
+                    + CAMERA_BOTTOM_DEFAULT_DR_PX;
+
+            float finalTopCx = topBaseCx + bakedTopDx + effTopDx;
+            float finalTopCy = topBaseCy + CAMERA_TOP_DEFAULT_DY_PX + topRingOffsetY;
+            float finalTopR = LyricsPreferences.applyRingSizeDelta(topBaseR, topRingSizeDelta);
+
+            float finalBotCx = botBaseCx + bakedBotDx + effBotDx;
+            float finalBotCy = botBaseCy + CAMERA_BOTTOM_DEFAULT_DY_PX + bottomRingOffsetY;
+            float finalBotR = LyricsPreferences.applyRingSizeDelta(botBaseR, bottomRingSizeDelta);
+
+            topCameraRingRect.set(
+                    finalTopCx - finalTopR, finalTopCy - finalTopR,
+                    finalTopCx + finalTopR, finalTopCy + finalTopR);
+            bottomCameraRingRect.set(
+                    finalBotCx - finalBotR, finalBotCy - finalBotR,
+                    finalBotCx + finalBotR, finalBotCy + finalBotR);
             cameraRingsValid = true;
             updateRingSafeClearance(w);
             logCameraRingGeometry("CUTOUT_RECTS", w, h);
@@ -955,55 +1061,66 @@ public final class KineticLyricsView extends View {
         }
 
         float cutoutW = cameraCutoutPx;
-        float cx = cameraOnLeft
+        float baseCx = cameraOnLeft
                 ? (cutoutW * CAMERA_RING_CENTER_X_RATIO)
                 : (w - cutoutW * CAMERA_RING_CENTER_X_RATIO);
-        float topCy = h * CAMERA_TOP_LENS_CENTER_Y_RATIO;
-        float bottomCy = h * CAMERA_BOTTOM_LENS_CENTER_Y_RATIO;
+        float topBaseCy = h * CAMERA_TOP_LENS_CENTER_Y_RATIO;
+        float bottomBaseCy = h * CAMERA_BOTTOM_LENS_CENTER_Y_RATIO;
 
-        float halfLensCenterSpacing = Math.abs(bottomCy - topCy) * 0.5f;
+        float halfLensCenterSpacing = Math.abs(bottomBaseCy - topBaseCy) * 0.5f;
         float maxMidRadius = halfLensCenterSpacing - strokePx * 0.6f;
-        float maxHorizRadius = Math.min(cx, w - cx) - strokePx * 0.5f;
-        float maxVertRadius = Math.min(topCy, h - bottomCy) - strokePx * 0.5f;
-        float maxRadius = Math.min(maxMidRadius, Math.min(maxHorizRadius, maxVertRadius));
-        float r = Math.min(cutoutW * CAMERA_RING_RADIUS_RATIO_OF_CUTOUT, maxRadius);
-        if (r < dp(12f)) {
+        float maxHorizRadius = Math.min(baseCx, w - baseCx) - strokePx * 0.5f;
+        float maxVertRadius = Math.min(topBaseCy, h - bottomBaseCy) - strokePx * 0.5f;
+        float maxBaseRadius = Math.min(maxMidRadius, Math.min(maxHorizRadius, maxVertRadius));
+        float baseR = Math.min(cutoutW * CAMERA_RING_RADIUS_RATIO_OF_CUTOUT, maxBaseRadius);
+        if (baseR < dp(12f)) {
             cameraRingsValid = false;
             updateRingSafeClearance(w);
             return;
         }
 
-        topCameraRingRect.set(cx - r, topCy - r, cx + r, topCy + r);
-        bottomCameraRingRect.set(cx - r, bottomCy - r, cx + r, bottomCy + r);
+        float finalTopCx = baseCx + bakedTopDx + effTopDx;
+        float finalTopCy = topBaseCy + CAMERA_TOP_DEFAULT_DY_PX + topRingOffsetY;
+        float finalTopR = LyricsPreferences.applyRingSizeDelta(baseR + CAMERA_TOP_DEFAULT_DR_PX, topRingSizeDelta);
+
+        float finalBotCx = baseCx + bakedBotDx + effBotDx;
+        float finalBotCy = bottomBaseCy + CAMERA_BOTTOM_DEFAULT_DY_PX + bottomRingOffsetY;
+        float finalBotR = LyricsPreferences.applyRingSizeDelta(baseR + CAMERA_BOTTOM_DEFAULT_DR_PX, bottomRingSizeDelta);
+
+        topCameraRingRect.set(
+                finalTopCx - finalTopR, finalTopCy - finalTopR,
+                finalTopCx + finalTopR, finalTopCy + finalTopR);
+        bottomCameraRingRect.set(
+                finalBotCx - finalBotR, finalBotCy - finalBotR,
+                finalBotCx + finalBotR, finalBotCy + finalBotR);
         cameraRingsValid = true;
         updateRingSafeClearance(w);
         logCameraRingGeometry("FALLBACK_RATIOS", w, h);
     }
 
-    private void setRingRectFromLensBounds(
+    private float computeBaseLensRadius(
             Rect lens,
             float cx,
             float cy,
             int viewW,
             int viewH,
             float halfLensCenterSpacing,
-            float strokePx,
-            RectF out) {
+            float strokePx) {
         float desiredR = Math.max(lens.width(), lens.height()) * 0.5f + CAMERA_RING_CUTOUT_PAD_PX;
         float maxMidRadius = halfLensCenterSpacing - strokePx * 0.6f;
         float maxHorizRadius = Math.min(cx, viewW - cx) - strokePx * 0.5f;
         float maxVertRadius = Math.min(cy, viewH - cy) - strokePx * 0.5f;
         float maxRadius = Math.min(maxMidRadius, Math.min(maxHorizRadius, maxVertRadius));
-        float finalR = Math.max(dp(12f), Math.min(desiredR, maxRadius));
-        out.set(cx - finalR, cy - finalR, cx + finalR, cy + finalR);
+        return Math.max(dp(12f), Math.min(desiredR, maxRadius));
     }
 
     private void logCameraRingGeometry(String source, int viewW, int viewH) {
         try {
             Log.d(LyricsRepository.LOG_TAG, String.format(
                     Locale.US,
-                    "CameraRings[%s] view=(%d,%d) top=(%.1f,%.1f,%.1f) bot=(%.1f,%.1f,%.1f)",
+                    "CameraRings[%s] enabled=%s view=(%d,%d) top=(%.1f,%.1f,%.1f) bot=(%.1f,%.1f,%.1f)",
                     source,
+                    cameraRingsEnabled,
                     viewW,
                     viewH,
                     topCameraRingRect.centerX(),
@@ -1020,13 +1137,16 @@ public final class KineticLyricsView extends View {
     private void updateRingSafeClearance(int viewW) {
         float nextLeft = 0f;
         float nextRightInset = 0f;
-        if (cameraRingsValid && viewW > 0) {
+        if (cameraRingsEnabled && cameraRingsValid && viewW > 0) {
             float ringPad = dp(CAMERA_RING_HALO_STROKE_DP) * 0.5f + dp(4f);
+            float maxClearance = Math.max(0f, viewW - safeRightPx - dp(120f));
             if (cameraOnLeft) {
-                nextLeft = Math.max(0f, Math.max(topCameraRingRect.right, bottomCameraRingRect.right) + ringPad);
+                float raw = Math.max(topCameraRingRect.right, bottomCameraRingRect.right) + ringPad;
+                nextLeft = Math.max(0f, Math.min(raw, maxClearance));
             } else {
+                float maxRightClearance = Math.max(0f, viewW - safeLeftPx - dp(120f));
                 float minLeftEdge = Math.min(topCameraRingRect.left, bottomCameraRingRect.left) - ringPad;
-                nextRightInset = Math.max(0f, viewW - minLeftEdge);
+                nextRightInset = Math.max(0f, Math.min(viewW - minLeftEdge, maxRightClearance));
             }
         }
         if (Math.abs(nextLeft - ringClearanceLeftPx) > 0.5f
@@ -1038,25 +1158,32 @@ public final class KineticLyricsView extends View {
     }
 
     private void drawAmbientEdgeGlow(Canvas canvas, int w, int h) {
-        if (edgeSweepGradient == null) return;
+        if (edgeSweepGradient == null || edgeGlowStyle == LyricsPreferences.EdgeGlowStyle.OFF) {
+            return;
+        }
         glowMatrix.setRotate(glowRotationDeg, w * 0.5f, h * 0.5f);
         edgeSweepGradient.setLocalMatrix(glowMatrix);
         edgeGlowPaint.setShader(edgeSweepGradient);
 
+        float styleScale = (edgeGlowStyle == LyricsPreferences.EdgeGlowStyle.SUBTLE) ? 0.55f : 1.0f;
         float intensity = (lyrics == null && isLoading)
                 ? (0.38f + 0.24f * (float) Math.sin(monotonicNowMs() * 0.004))
                 : frameState.glowIntensity;
-        float pulseExpand = 1f + frameSnapshot.beatImpulse * 0.34f + (frameState.isChorus ? 0.16f : 0f);
+        float pulseExpand = (1f + frameSnapshot.beatImpulse * 0.34f + (frameState.isChorus ? 0.16f : 0f))
+                * styleScale;
 
         // Anchor strokes flush to (0, 0, w, h) along the 97px rounded Display 1 bezel with lush inward feather
         canvas.save();
         canvas.clipPath(edgeClipPath);
         edgeRect.set(0f, 0f, w, h);
-        drawFlushGlowStroke(canvas, dp(54f) * pulseExpand, Math.round(intensity * 24f));
-        drawFlushGlowStroke(canvas, dp(36f) * pulseExpand, Math.round(intensity * 44f));
-        drawFlushGlowStroke(canvas, dp(22f) * pulseExpand, Math.round(intensity * 78f));
-        drawFlushGlowStroke(canvas, dp(11.5f) * pulseExpand, Math.round(intensity * 138f));
-        drawFlushGlowStroke(canvas, dp(4.6f) * pulseExpand, Math.round(Math.min(245f, 92f + intensity * 153f)));
+        drawFlushGlowStroke(canvas, dp(54f) * pulseExpand, Math.round(intensity * 24f * styleScale));
+        drawFlushGlowStroke(canvas, dp(36f) * pulseExpand, Math.round(intensity * 44f * styleScale));
+        drawFlushGlowStroke(canvas, dp(22f) * pulseExpand, Math.round(intensity * 78f * styleScale));
+        drawFlushGlowStroke(canvas, dp(11.5f) * pulseExpand, Math.round(intensity * 138f * styleScale));
+        drawFlushGlowStroke(
+                canvas,
+                dp(4.6f) * pulseExpand,
+                Math.round(Math.min(245f, (92f + intensity * 153f) * styleScale)));
         canvas.restore();
     }
 
@@ -1520,6 +1647,47 @@ public final class KineticLyricsView extends View {
         cachedNextLineIdx = -2;
         cachedLayoutWidth = -1;
         cachedFallbackTitleWidth = -1;
+        cachedFooterWidth = -1;
+    }
+
+    private void ensureEllipsizedFooter(float maxWidthPx) {
+        int roundedW = Math.round(maxWidthPx);
+        if (roundedW == cachedFooterWidth) {
+            return;
+        }
+        cachedFooterWidth = roundedW;
+        if (rawFooterText.isEmpty() || maxWidthPx <= 1f) {
+            cachedEllipsizedFooterText = "";
+            return;
+        }
+        if (attributionPaint.measureText(rawFooterText) <= maxWidthPx) {
+            cachedEllipsizedFooterText = rawFooterText;
+            return;
+        }
+        float ellipsisW = attributionPaint.measureText("…");
+        int count = attributionPaint.breakText(
+                rawFooterText, true, Math.max(1f, maxWidthPx - ellipsisW), null);
+        cachedEllipsizedFooterText = rawFooterText.substring(0, Math.max(1, count)).trim() + "…";
+    }
+
+    static String formatFooterText(SyncedLyrics lyrics) {
+        if (lyrics == null) {
+            return "";
+        }
+        String resolvedTitle = lyrics.title != null ? lyrics.title.trim() : "";
+        String resolvedArtist = lyrics.artist != null ? lyrics.artist.trim() : "";
+        String attr = lyrics.attribution != null ? lyrics.attribution.trim() : "";
+
+        if (!resolvedTitle.isEmpty()) {
+            if (!attr.isEmpty()) {
+                return resolvedTitle + " · " + attr;
+            }
+            if (!resolvedArtist.isEmpty() && (resolvedTitle.length() + resolvedArtist.length() <= 38)) {
+                return resolvedTitle + " — " + resolvedArtist;
+            }
+            return resolvedTitle;
+        }
+        return attr;
     }
 
     private void ensureFallbackTitleLines(float maxWidthPx) {
