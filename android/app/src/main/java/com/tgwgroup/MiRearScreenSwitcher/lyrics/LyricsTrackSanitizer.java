@@ -137,10 +137,12 @@ public final class LyricsTrackSanitizer {
     // Bracketed or parenthetical international noise (EN / FR / AR / years / fluff)
     private static final Pattern BRACKETED_NOISE_PATTERN = Pattern.compile(
             "(?i)\\s*[\\(\\[【（]\\s*(?:"
-                    + "official\\s*(?:4k\\s*|8k\\s*|hd\\s*)?(?:music\\s*)?(?:video|audio|lyric(?:s)?\\s*video|visualizer|mv|hd|4k|8k)"
+                    + "(?:official|exclusive)\\s*(?:4k\\s*|8k\\s*|hd\\s*)?(?:music\\s*)?(?:video|audio|lyric(?:s)?\\s*video|visualizer|mv|hd|4k|8k)"
+                    + "|exclusive(?:\\s*(?:music\\s*)?(?:video|audio|mv))?"
                     + "|music\\s*video|lyric(?:s)?(?:\\s*video)?|visualizer|audio(?:\\s*only)?|full\\s*(?:song|audio|video)"
                     + "|hd|4k|8k|uhd|hq|mv|explicit|clean"
                     + "|(?:\\d{4}\\s*)?remaster(?:ed)?(?:\\s*(?:\\d{4}|version|edition))?"
+                    + "|prod\\.?\\s*(?:by)?\\s+[^\\)\\]】）]+"
                     + "|clip(?:\\s*(?:vid[eé]o\\s*)?officiel(?:le)?)?"
                     + "|audio\\s*officiel(?:\\s*\\+?\\s*paroles)?"
                     + "|paroles(?:\\s*\\+?\\s*audio(?:\\s*officiel)?)?"
@@ -155,16 +157,21 @@ public final class LyricsTrackSanitizer {
     // Standalone / trailing noise phrases outside brackets
     private static final Pattern STANDALONE_NOISE_PATTERN = Pattern.compile(
             "(?i)(?:^|\\s+)(?:"
-                    + "official\\s*(?:4k\\s*|8k\\s*|hd\\s*)?(?:music\\s*)?(?:video|audio|lyric(?:s)?\\s*video|visualizer|mv)"
+                    + "(?:official|exclusive)\\s*(?:4k\\s*|8k\\s*|hd\\s*)?(?:music\\s*)?(?:video|audio|lyric(?:s)?\\s*video|visualizer|mv)"
                     + "|music\\s*video|lyric(?:s)?\\s*video|full\\s*(?:song|audio|video)"
                     + "|clip\\s*(?:vid[eé]o\\s*)?officiel(?:le)?"
                     + "|audio\\s*officiel(?:\\s*\\+\\s*paroles)?"
                     + "|version\\s*officielle|vid[eé]o\\s*officielle"
                     + "|(?:\\d{4}\\s*)?remaster(?:ed)?(?:\\s+\\d{4})?"
-                    + "|\\blyrics\\b|\\bparoles\\b|\\bvisualizer\\b|\\bofficiel(?:le)?\\b|\\bofficial\\b|\\b4k\\b|\\b8k\\b|\\bhd\\b"
+                    + "|\\blyrics\\b|\\bparoles\\b|\\bvisualizer\\b|\\bofficiel(?:le)?\\b|\\bofficial\\b|\\bexclusive\\b|\\b4k\\b|\\b8k\\b|\\bhd\\b"
                     + "|الكليب\\s*الرسمي|فيديو\\s*كليب(?:\\s*رسمي)?|الفيديو\\s*الرسمي"
                     + "|(?:أ|ا)وديو\\s*رسمي|كلمات|حصريا|حصرياً|بدون\\s*موسيقى"
                     + ")(?=$|\\s+|[\\-–—])");
+
+    private static final Pattern TRAILING_PROD_BY_PATTERN = Pattern.compile(
+            "(?i)\\s+prod\\.?\\s*(?:by)?\\s+[^\\-–—|()\\[\\]]+$");
+    private static final Pattern QUOTED_SEGMENT_PATTERN = Pattern.compile(
+            "^(.*?)[\"“”«»]([^\"“”«»]{2,60})[\"“”«»](.*)$");
 
     private static final Pattern TRAILING_YEAR_PATTERN = Pattern.compile("\\s*[\\-–—]\\s*(?:19|20)\\d{2}\\s*$");
     private static final Pattern STANDALONE_YEAR_PATTERN = Pattern.compile("^(?:19|20)\\d{2}$");
@@ -347,6 +354,17 @@ public final class LyricsTrackSanitizer {
             }
         }
 
+        // Detect quoted artist/title forms when no dash/slash split matched (e.g. GHALTANA "Saad Lamjarred")
+        Matcher quotedMatcher = QUOTED_SEGMENT_PATTERN.matcher(preSplit);
+        if (quotedMatcher.matches()) {
+            String quotedInner = stripAllNoiseFromTitle(quotedMatcher.group(2));
+            String outside = stripAllNoiseFromTitle(
+                    normalizeSpaces(quotedMatcher.group(1) + " " + quotedMatcher.group(3)));
+            if (!quotedInner.isEmpty() && !outside.isEmpty()) {
+                return buildOrientedPairCandidates(quotedInner, outside, true);
+            }
+        }
+
         return buildSingleSideSegment(matchedScriptArtist, fullyCleaned);
     }
 
@@ -391,6 +409,7 @@ public final class LyricsTrackSanitizer {
             if (!coreTitle.isEmpty() && !foldForMatching(coreTitle).equals(foldForMatching(titleSide))) {
                 fallbacks.add(buildCandidate(artistSide, coreTitle, false));
             }
+            addCommaPrimaryArtistFallback(fallbacks, artistSide, !coreTitle.isEmpty() ? coreTitle : titleSide);
             if (includeSwappedFallback) {
                 fallbacks.add(buildCandidate(titleSide, artistSide, true));
                 String coreSwappedTitle = stripParentheticalSubtitles(artistSide);
@@ -406,7 +425,7 @@ public final class LyricsTrackSanitizer {
 
     private static SegmentCandidates buildSingleSideSegment(String artist, String title) {
         List<QueryCandidate> primaries = new ArrayList<>(1);
-        List<QueryCandidate> fallbacks = new ArrayList<>(3);
+        List<QueryCandidate> fallbacks = new ArrayList<>(4);
 
         String safeArtist = isPlaceholderArtist(artist) ? "" : artist;
         boolean artistLooksLikeClutteredTitle = !safeArtist.isEmpty()
@@ -431,6 +450,7 @@ public final class LyricsTrackSanitizer {
             if (!coreTitle.isEmpty() && !foldForMatching(coreTitle).equals(foldForMatching(title))) {
                 fallbacks.add(buildCandidate(safeArtist, coreTitle, false));
             }
+            addCommaPrimaryArtistFallback(fallbacks, safeArtist, !coreTitle.isEmpty() ? coreTitle : title);
             if (!safeArtist.isEmpty() && !title.isEmpty() && !isGenericOrChannelArtist(safeArtist)) {
                 String cleanedSwappedTitle = stripAllNoiseFromTitle(safeArtist);
                 if (!cleanedSwappedTitle.isEmpty()) {
@@ -439,6 +459,17 @@ public final class LyricsTrackSanitizer {
             }
         }
         return new SegmentCandidates(primaries, fallbacks);
+    }
+
+    private static void addCommaPrimaryArtistFallback(
+            List<QueryCandidate> fallbacks, String artist, String title) {
+        if (artist == null || title == null || title.isEmpty()) return;
+        int commaIdx = artist.indexOf(',');
+        if (commaIdx <= 0) return;
+        String firstArtist = normalizeSpaces(artist.substring(0, commaIdx));
+        if (!firstArtist.isEmpty() && !isPlaceholderArtist(firstArtist)) {
+            fallbacks.add(buildCandidate(firstArtist, title, false));
+        }
     }
 
     private static List<String> splitBilingualSegments(String rawTitle) {
@@ -681,6 +712,7 @@ public final class LyricsTrackSanitizer {
         String s = stripNoiseTags(value);
         for (int pass = 0; pass < 4; pass++) {
             String next = STANDALONE_NOISE_PATTERN.matcher(s).replaceAll(" ");
+            next = TRAILING_PROD_BY_PATTERN.matcher(next).replaceAll("");
             next = TRAILING_YEAR_PATTERN.matcher(next).replaceAll("");
             next = EDGE_DASH_PATTERN.matcher(next).replaceAll("").trim();
             if (next.equals(s)) {
@@ -703,6 +735,7 @@ public final class LyricsTrackSanitizer {
         String current = value;
         for (int pass = 0; pass < 3; pass++) {
             String next = BRACKETED_REMIX_OR_EDIT_PATTERN.matcher(current).replaceAll(" ");
+            next = TRAILING_PROD_BY_PATTERN.matcher(next).replaceAll("");
             next = TRAILING_REMIX_OR_EDIT_PATTERN.matcher(next).replaceAll("");
             next = EDGE_DASH_PATTERN.matcher(next).replaceAll("").trim();
             if (next.equals(current)) {

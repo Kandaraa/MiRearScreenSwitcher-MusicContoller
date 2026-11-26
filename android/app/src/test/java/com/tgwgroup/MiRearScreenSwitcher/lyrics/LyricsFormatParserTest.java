@@ -405,25 +405,27 @@ public class LyricsFormatParserTest {
                 lrc, 208_000L, "artist|song", "Song", "Artist", "", SyncedLyrics.SourceProvider.LRCLIB);
         assertNotNull(studioLyrics);
 
-        // YouTube video: 233s player vs 208s studio -> auto-calculated +25000ms offset
+        // YouTube video: 241s player vs 208s studio (+33s, e.g. outro/credits on official MV)
+        // Non-destructive default keeps offsetMs == 0L while exposing suggestedOffsetMs == +33000L
         LyricsOffsetStore.OffsetResolution ytRes = store.resolve(
-                studioLyrics.trackKey, "com.google.android.youtube", 233_000L, studioLyrics, false);
+                studioLyrics.trackKey, "com.google.android.youtube", 241_000L, studioLyrics, false);
         assertTrue(ytRes.isAutoDetected);
         assertFalse(ytRes.isUserCalibrated);
-        assertEquals(25_000L, ytRes.offsetMs);
+        assertEquals(0L, ytRes.offsetMs);
+        assertEquals(33_000L, ytRes.suggestedOffsetMs);
 
-        // Verify offset-shifted binary search: playerPos=26000 with offset=+25000 -> effectivePos=1000 -> line 0!
-        assertEquals(-1, studioLyrics.findActiveLineIndex(10_000L, ytRes.offsetMs));
-        assertEquals(0, studioLyrics.findActiveLineIndex(26_000L, ytRes.offsetMs));
-        assertEquals(1, studioLyrics.findActiveLineIndex(30_000L, ytRes.offsetMs));
-
-        // Save user nudge on YouTube and confirm Spotify stays isolated at 0ms
-        store.save(studioLyrics.trackKey, "com.google.android.youtube", 233_000L, 26_500L, true);
+        // Save user nudge on YouTube (+26.5s) and verify saved offset is ALWAYS applied
+        store.save(studioLyrics.trackKey, "com.google.android.youtube", 241_000L, 26_500L, true);
         LyricsOffsetStore.OffsetResolution ytSaved = store.resolve(
-                studioLyrics.trackKey, "com.google.android.youtube", 233_000L, studioLyrics, false);
+                studioLyrics.trackKey, "com.google.android.youtube", 241_000L, studioLyrics, false);
         assertEquals(26_500L, ytSaved.offsetMs);
         assertTrue(ytSaved.isUserCalibrated);
         assertFalse(ytSaved.isAutoDetected);
+
+        // Verify offset-shifted binary search with applied user offset (+26500ms)
+        assertEquals(-1, studioLyrics.findActiveLineIndex(10_000L, ytSaved.offsetMs));
+        assertEquals(0, studioLyrics.findActiveLineIndex(27_500L, ytSaved.offsetMs));
+        assertEquals(1, studioLyrics.findActiveLineIndex(31_500L, ytSaved.offsetMs));
 
         // Spotify & YouTube Music must stay isolated at 0ms
         assertFalse(LyricsOffsetStore.isVideoPlayerPackage("com.google.android.apps.youtube.music"));
@@ -433,6 +435,7 @@ public class LyricsFormatParserTest {
         LyricsOffsetStore.OffsetResolution spotifyRes = store.resolve(
                 studioLyrics.trackKey, "com.spotify.music", 208_000L, studioLyrics, false);
         assertEquals(0L, spotifyRes.offsetMs);
+        assertEquals(0L, spotifyRes.suggestedOffsetMs);
         assertFalse(spotifyRes.isAutoDetected);
 
         // JSON round-trip preserves isrc, attribution, isChorus, isCjk
@@ -749,5 +752,119 @@ public class LyricsFormatParserTest {
                 "راغب علامة|نسيني الدنيا", "com.google.android.youtube", 210_000L, reloaded, true);
         assertEquals(4500L, res.offsetMs);
         assertTrue(res.isUserCalibrated);
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Hardware-Test Polish: prod by, Quoted Artist, Mashup, KuGou Guard, Artist-Only Reject & Key Preservation
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testProdByQuotedArtistAndMashupSanitizerFixes() {
+        // 1. "Milano prod by Slembeatz" -> "Milano"
+        LyricsTrackSanitizer.SanitizedTrack milano = LyricsTrackSanitizer.sanitize(
+                "Milano prod by Slembeatz", "ArtistX", "");
+        assertEquals("Milano", milano.cleanTitle);
+        assertEquals("ArtistX", milano.cleanArtist);
+
+        // 2. GHALTANA "Saad Lamjarred" (EXCLUSIVE Music Video) with unrelated uploader "MKICH"
+        LyricsTrackSanitizer.SanitizedTrack ghaltana = LyricsTrackSanitizer.sanitize(
+                "GHALTANA \"Saad Lamjarred\" (EXCLUSIVE Music Video)", "MKICH", "");
+        assertTrue(ghaltana.isLikelyMusicVideo);
+        assertEquals("Saad Lamjarred", ghaltana.candidates.get(0).cleanArtist);
+        assertEquals("GHALTANA", ghaltana.candidates.get(0).cleanTitle);
+        boolean foundSwapped = false;
+        for (int i = 1; i < ghaltana.candidates.size(); i++) {
+            LyricsTrackSanitizer.QueryCandidate c = ghaltana.candidates.get(i);
+            if ("GHALTANA".equals(c.cleanArtist) && "Saad Lamjarred".equals(c.cleanTitle)) {
+                foundSwapped = true;
+            }
+        }
+        assertTrue("Expected swapped fallback (GHALTANA, Saad Lamjarred)", foundSwapped);
+
+        // 3. Comma-separated mashup artists -> includes fallback ("Eminem", "Without Me")
+        LyricsTrackSanitizer.SanitizedTrack mashup = LyricsTrackSanitizer.sanitize(
+                "Without Me (Remix)", "Eminem, 50 Cent, 2Pac, Biggie", "");
+        boolean foundPrimaryMashupFallback = false;
+        for (int i = 0; i < mashup.candidates.size(); i++) {
+            LyricsTrackSanitizer.QueryCandidate c = mashup.candidates.get(i);
+            if ("Eminem".equals(c.cleanArtist) && "Without Me".equals(c.cleanTitle)) {
+                foundPrimaryMashupFallback = true;
+            }
+        }
+        assertTrue("Expected primary-artist mashup fallback (Eminem, Without Me)", foundPrimaryMashupFallback);
+    }
+
+    @Test
+    public void testKuGouNonCjkScriptAndDurationGuards() {
+        SyncedLyrics cjkKuGou = LyricsFormatParser.parseLrc(
+                "[00:05.00]拉丁热舞 玛丽亚\n", 260_000L,
+                "ricky martin|maria", "María", "Ricky Martin", "",
+                SyncedLyrics.SourceProvider.KUGOU);
+        assertNotNull(cjkKuGou);
+        assertTrue(cjkKuGou.hasCjkLines());
+
+        // Non-CJK track MUST reject KuGou result containing CJK lines
+        assertFalse("Non-CJK track must reject CJK KuGou result",
+                LyricsRepository.isAcceptableKuGouResult("Ricky Martin", "María", cjkKuGou, 260_000L));
+
+        // CJK track MAY accept CJK KuGou result
+        assertTrue("CJK track should accept CJK KuGou result",
+                LyricsRepository.isAcceptableKuGouResult("YOASOBI", "アイドル", cjkKuGou, 260_000L));
+
+        // Non-CJK KuGou track with > 8000ms duration drift vs Stage A LINE track MUST be rejected
+        SyncedLyrics latinKuGou = LyricsFormatParser.parseLrc(
+                "[00:05.00]Un dos tres un pasito palante Maria\n", 290_000L,
+                "ricky martin|maria", "María", "Ricky Martin", "",
+                SyncedLyrics.SourceProvider.KUGOU);
+        assertNotNull(latinKuGou);
+        assertFalse("KuGou upgrade drifting > 8s from Stage A LINE duration must be rejected",
+                LyricsRepository.isAcceptableKuGouResult("Ricky Martin", "María", latinKuGou, 260_000L));
+        assertTrue("KuGou upgrade within 8s of Stage A LINE duration should be accepted",
+                LyricsRepository.isAcceptableKuGouResult("Ricky Martin", "María", latinKuGou, 285_000L));
+    }
+
+    @Test
+    public void testArtistOnlyFalseMatchRejection() {
+        // Must reject unrelated song "Sama3 Hoss (feat. Karim Mahmoud Abdelaziz)" when querying artist name
+        int score1 = LyricsRepository.scoreMetadataMatch(
+                LyricsTrackSanitizer.foldForMatching("Karim Mahmoud Abdelaziz Ft Mohamed Osama"),
+                LyricsTrackSanitizer.foldForMatching("Karim Mahmoud Abdelaziz"),
+                LyricsTrackSanitizer.foldForMatching("Sama3 Hoss (feat. Karim Mahmoud Abdelaziz)"),
+                LyricsTrackSanitizer.foldForMatching("Karim Mahmoud Abdelaziz"));
+        assertTrue("Artist-only featured hit must be rejected, got " + score1, score1 < 0);
+
+        int score2 = LyricsRepository.scoreMetadataMatch(
+                LyricsTrackSanitizer.foldForMatching("El Ghazala Ray2a"),
+                LyricsTrackSanitizer.foldForMatching("Karim Mahmoud Abdelaziz"),
+                LyricsTrackSanitizer.foldForMatching("Sama3 Hoss (feat. Karim Mahmoud Abdelaziz)"),
+                LyricsTrackSanitizer.foldForMatching("Karim Mahmoud Abdelaziz"));
+        assertTrue("Unrelated song by same artist must be rejected, got " + score2, score2 < 0);
+
+        // Genuine title match with featured suffix in candidate MUST still pass
+        int goodScore = LyricsRepository.scoreMetadataMatch(
+                LyricsTrackSanitizer.foldForMatching("Sapés comme jamais"),
+                LyricsTrackSanitizer.foldForMatching("GIMS"),
+                LyricsTrackSanitizer.foldForMatching("Sapés comme jamais (feat. Niska)"),
+                LyricsTrackSanitizer.foldForMatching("GIMS"));
+        assertTrue("Valid title match must succeed, got " + goodScore, goodScore >= 60);
+    }
+
+    @Test
+    public void testRepositoryPreservesOriginalRequestedTrackKey() {
+        SyncedLyrics lrcRedCanonical = LyricsFormatParser.parseTtml(
+                "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div>"
+                        + "<p begin=\"5.000\" end=\"8.000\"><span begin=\"5.000\" end=\"8.000\">اختياراتي</span></p>"
+                        + "</div></body></tt>",
+                "ahmed saad|اختياراتي", "اختياراتي", "Ahmed Saad", "", 195_000L,
+                SyncedLyrics.SourceProvider.LRC_RED, "EG1234567890", "lrc.red");
+        assertNotNull(lrcRedCanonical);
+
+        String requestedKey = "ahmed saad|ekhtayaraty";
+        SyncedLyrics normalized = LyricsRepository.normalizeResultTrackKey(requestedKey, lrcRedCanonical);
+        assertNotNull(normalized);
+        assertEquals("Callback result must preserve original requestedTrackKey",
+                requestedKey, normalized.trackKey);
+        assertEquals("EG1234567890", normalized.isrc);
+        assertEquals("lrc.red", normalized.attribution);
     }
 }

@@ -17,6 +17,7 @@ import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -26,6 +27,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLException;
 
@@ -69,6 +71,9 @@ public final class LyricsRepository {
     private static final long STAGE_A_WORD_UPGRADE_GRACE_MS = 2600L;
     private static final long STAGE_B_TOTAL_CAP_MS = 3500L;
     private static final long BETTER_LYRICS_DEFAULT_COOLDOWN_MS = 600_000L; // 10 min
+    private static final long KUGOU_UPGRADE_MAX_DURATION_DRIFT_MS = 8000L;
+    private static final Pattern FOLDED_FEAT_TAIL_PATTERN =
+            Pattern.compile("(?:^|\\s+)(?:feat|ft|featuring|with)\\s+.*$");
 
     public enum FetchMode {
         INSTANT_PROGRESSIVE,
@@ -158,6 +163,20 @@ public final class LyricsRepository {
                 LyricsTrackSanitizer.QueryCandidate candidate, long effDurationMs);
     }
 
+    private static final class InFlightFetch {
+        final String requestedTrackKey;
+        final List<Callback> subscribers = new ArrayList<>(2);
+        SyncedLyrics latestPreliminary;
+        boolean finished;
+
+        InFlightFetch(String requestedTrackKey, Callback initialCallback) {
+            this.requestedTrackKey = requestedTrackKey;
+            if (initialCallback != null) {
+                this.subscribers.add(initialCallback);
+            }
+        }
+    }
+
     private static volatile LyricsRepository instance;
 
     private final Context appContext;
@@ -170,6 +189,8 @@ public final class LyricsRepository {
         return t;
     });
     private final AtomicLong requestSeq = new AtomicLong(0L);
+    private final Object inFlightLock = new Object();
+    private final Map<String, InFlightFetch> inFlightFetches = new HashMap<>();
     private volatile long betterLyricsBlockedUntilMs = 0L;
 
     private LyricsRepository(Context context) {
@@ -221,7 +242,47 @@ public final class LyricsRepository {
             final Callback callback) {
         final long seq = requestSeq.incrementAndGet();
         final FetchMode effectiveMode = (mode != null) ? mode : FetchMode.INSTANT_PROGRESSIVE;
-        executor.execute(() -> runFullPipeline(seq, rawTitle, rawArtist, rawAlbum, durationMs, effectiveMode, callback));
+        final LyricsTrackSanitizer.SanitizedTrack track =
+                LyricsTrackSanitizer.sanitize(rawTitle, rawArtist, rawAlbum);
+        final String requestedTrackKey = track.trackKey;
+
+        if (track.cleanTitle.isEmpty() || "unknown".equalsIgnoreCase(track.cleanTitle)) {
+            if (callback != null) {
+                executor.execute(() -> invokeCallbackSafe(callback, requestedTrackKey, null, true));
+            }
+            return seq;
+        }
+
+        // Coalesce concurrent requests for the same canonical trackKey so NotificationService prefetch
+        // + RearMediaShadeController + YouTube metadata bursts share one HTTP waterfall and never drop callbacks!
+        final InFlightFetch fetchToRun;
+        final SyncedLyrics replayPreliminary;
+        synchronized (inFlightLock) {
+            InFlightFetch existing = inFlightFetches.get(requestedTrackKey);
+            if (existing != null && !existing.finished) {
+                if (callback != null) {
+                    existing.subscribers.add(callback);
+                }
+                replayPreliminary = existing.latestPreliminary;
+                fetchToRun = null;
+            } else {
+                InFlightFetch created = new InFlightFetch(requestedTrackKey, callback);
+                inFlightFetches.put(requestedTrackKey, created);
+                fetchToRun = created;
+                replayPreliminary = null;
+            }
+        }
+
+        if (fetchToRun == null) {
+            if (callback != null && replayPreliminary != null) {
+                executor.execute(() -> invokeCallbackSafe(
+                        callback, requestedTrackKey,
+                        normalizeResultTrackKey(requestedTrackKey, replayPreliminary), false));
+            }
+            return seq;
+        }
+
+        executor.execute(() -> runFullPipeline(track, durationMs, effectiveMode, fetchToRun));
         return seq;
     }
 
@@ -231,22 +292,57 @@ public final class LyricsRepository {
             String rawAlbum,
             long durationMs) {
         final SyncedLyrics[] finalHolder = new SyncedLyrics[1];
-        long seq = requestSeq.incrementAndGet();
-        runFullPipeline(seq, rawTitle, rawArtist, rawAlbum, durationMs, FetchMode.WAIT_FOR_BEST,
-                (key, lyrics, isFinal) -> {
-                    if (isFinal) {
-                        finalHolder[0] = lyrics;
-                    }
-                });
+        LyricsTrackSanitizer.SanitizedTrack track = LyricsTrackSanitizer.sanitize(rawTitle, rawArtist, rawAlbum);
+        InFlightFetch syncFetch = new InFlightFetch(track.trackKey, (key, lyrics, isFinal) -> {
+            if (isFinal) {
+                finalHolder[0] = lyrics;
+            }
+        });
+        runFullPipeline(track, durationMs, FetchMode.WAIT_FOR_BEST, syncFetch);
         return finalHolder[0];
     }
 
-    private void emitCallback(long seq, Callback callback, String trackKey, SyncedLyrics lyrics, boolean isFinal) {
-        if (callback == null || requestSeq.get() != seq) {
-            return;
+    static SyncedLyrics normalizeResultTrackKey(String requestedTrackKey, SyncedLyrics resolved) {
+        if (resolved == null) return null;
+        return resolved.withCanonicalTrackKey(requestedTrackKey);
+    }
+
+    private void emitPreliminaryToSubscribers(InFlightFetch fetch, SyncedLyrics preliminary) {
+        if (fetch == null || preliminary == null) return;
+        SyncedLyrics normalized = normalizeResultTrackKey(fetch.requestedTrackKey, preliminary);
+        List<Callback> snapshot;
+        synchronized (inFlightLock) {
+            if (fetch.finished) return;
+            fetch.latestPreliminary = normalized;
+            snapshot = new ArrayList<>(fetch.subscribers);
         }
+        for (int i = 0; i < snapshot.size(); i++) {
+            invokeCallbackSafe(snapshot.get(i), fetch.requestedTrackKey, normalized, false);
+        }
+    }
+
+    private void emitFinalToSubscribers(InFlightFetch fetch, SyncedLyrics finalResult) {
+        if (fetch == null) return;
+        SyncedLyrics normalized = normalizeResultTrackKey(fetch.requestedTrackKey, finalResult);
+        List<Callback> snapshot;
+        synchronized (inFlightLock) {
+            fetch.finished = true;
+            if (inFlightFetches.get(fetch.requestedTrackKey) == fetch) {
+                inFlightFetches.remove(fetch.requestedTrackKey);
+            }
+            snapshot = new ArrayList<>(fetch.subscribers);
+            fetch.subscribers.clear();
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            invokeCallbackSafe(snapshot.get(i), fetch.requestedTrackKey, normalized, true);
+        }
+    }
+
+    private static void invokeCallbackSafe(
+            Callback callback, String requestedTrackKey, SyncedLyrics lyrics, boolean isFinal) {
+        if (callback == null) return;
         try {
-            callback.onLyricsResult(trackKey, lyrics, isFinal);
+            callback.onLyricsResult(requestedTrackKey, lyrics, isFinal);
         } catch (Throwable ignored) {}
     }
 
@@ -255,121 +351,132 @@ public final class LyricsRepository {
     // =========================================================================
 
     private void runFullPipeline(
-            long seq,
-            String rawTitle,
-            String rawArtist,
-            String rawAlbum,
+            LyricsTrackSanitizer.SanitizedTrack track,
             long durationMs,
             FetchMode mode,
-            Callback callback) {
+            InFlightFetch inFlight) {
         long startMs = monotonicNowMs();
-        LyricsTrackSanitizer.SanitizedTrack track = LyricsTrackSanitizer.sanitize(rawTitle, rawArtist, rawAlbum);
-        if (track.cleanTitle.isEmpty() || "unknown".equalsIgnoreCase(track.cleanTitle)) {
-            emitCallback(seq, callback, track.trackKey, null, true);
-            return;
-        }
+        final String requestedTrackKey = track.trackKey;
+        boolean emittedFinal = false;
+        try {
+            if (track.cleanTitle.isEmpty() || "unknown".equalsIgnoreCase(track.cleanTitle)) {
+                emitFinalToSubscribers(inFlight, null);
+                emittedFinal = true;
+                return;
+            }
 
-        // Stage -1: Offline custom override -> Memory/Disk cache (0ms)
-        SyncedLyrics custom = loadCustomLocalOverride(track, durationMs);
-        if (custom != null) {
-            logResolved(custom, true, monotonicNowMs() - startMs);
-            emitCallback(seq, callback, track.trackKey, custom, true);
-            return;
-        }
+            // Stage -1: Offline custom override -> Memory/Disk cache (0ms)
+            SyncedLyrics custom = loadCustomLocalOverride(track, durationMs);
+            if (custom != null) {
+                custom = normalizeResultTrackKey(requestedTrackKey, custom);
+                logResolved(custom, true, monotonicNowMs() - startMs);
+                emitFinalToSubscribers(inFlight, custom);
+                emittedFinal = true;
+                return;
+            }
 
-        SyncedLyrics cached = cache.get(track.trackKey, durationMs);
-        if (cached != null) {
-            logResolved(cached, true, monotonicNowMs() - startMs);
-            emitCallback(seq, callback, track.trackKey, cached, true);
-            return;
-        }
-        if (cache.isNegativelyCached(track.trackKey)) {
-            emitCallback(seq, callback, track.trackKey, null, true);
-            return;
-        }
+            SyncedLyrics cached = cache.get(requestedTrackKey, durationMs);
+            if (cached != null) {
+                cached = normalizeResultTrackKey(requestedTrackKey, cached);
+                logResolved(cached, true, monotonicNowMs() - startMs);
+                emitFinalToSubscribers(inFlight, cached);
+                emittedFinal = true;
+                return;
+            }
+            if (cache.isNegativelyCached(requestedTrackKey)) {
+                emitFinalToSubscribers(inFlight, null);
+                emittedFinal = true;
+                return;
+            }
 
-        long durationSec = durationMs > 0L ? Math.round(durationMs / 1000.0) : 0L;
-        List<LyricsTrackSanitizer.QueryCandidate> candidates = track.candidates;
-        LyricsTrackSanitizer.QueryCandidate cand0 = candidates.get(0);
+            long durationSec = durationMs > 0L ? Math.round(durationMs / 1000.0) : 0L;
+            List<LyricsTrackSanitizer.QueryCandidate> candidates = track.candidates;
+            LyricsTrackSanitizer.QueryCandidate cand0 = candidates.get(0);
 
-        // Stage A: 4-way parallel race on Candidate 1 (Binimum + BetterLyrics + LRCLIB + Stage 0 Deezer/iTunes->lrc.red)
-        StageAOutcome primaryStageA = runPrimaryStageA(
-                seq, track, cand0, durationMs, durationSec, mode, callback, startMs);
+            // Stage A: 4-way parallel race on Candidate 1 (Binimum + BetterLyrics + LRCLIB + Stage 0 Deezer/iTunes->lrc.red)
+            StageAOutcome primaryStageA = runPrimaryStageA(
+                    track, cand0, durationMs, durationSec, mode, inFlight, startMs);
 
-        SyncedLyrics winner = primaryStageA.bestLyrics;
-        String fallbackPlain = primaryStageA.plainFallback;
-        TrackIdentityResolver.CanonicalTrack canonical = primaryStageA.canonicalTrack;
+            SyncedLyrics winner = primaryStageA.bestLyrics;
+            String fallbackPlain = primaryStageA.plainFallback;
+            TrackIdentityResolver.CanonicalTrack canonical = primaryStageA.canonicalTrack;
 
-        // Multi-candidate Stage A fallback (Candidates 2..4) when Candidate 1 produced no synced lyrics
-        if (!hasUsableSyncedLyrics(winner) && candidates.size() > 1) {
-            for (int i = 1; i < candidates.size(); i++) {
-                if (requestSeq.get() != seq) return;
-                LyricsTrackSanitizer.QueryCandidate cand = candidates.get(i);
-                StageAOutcome nextStageA = runSecondaryStageA(track, cand, durationMs, durationSec, true);
-                if (nextStageA.canonicalTrack != null && (canonical == null || canonical.isrc.isEmpty())) {
-                    canonical = nextStageA.canonicalTrack;
-                }
-                if (nextStageA.plainFallback != null && fallbackPlain == null) {
-                    fallbackPlain = nextStageA.plainFallback;
-                }
-                if (hasUsableSyncedLyrics(nextStageA.bestLyrics)) {
-                    winner = nextStageA.bestLyrics;
-                    break;
-                } else if (winner == null && nextStageA.bestLyrics != null) {
-                    winner = nextStageA.bestLyrics;
+            // Multi-candidate Stage A fallback (Candidates 2..4) when Candidate 1 produced no synced lyrics
+            if (!hasUsableSyncedLyrics(winner) && candidates.size() > 1) {
+                for (int i = 1; i < candidates.size(); i++) {
+                    LyricsTrackSanitizer.QueryCandidate cand = candidates.get(i);
+                    StageAOutcome nextStageA = runSecondaryStageA(track, cand, durationMs, durationSec, true);
+                    if (nextStageA.canonicalTrack != null && (canonical == null || canonical.isrc.isEmpty())) {
+                        canonical = nextStageA.canonicalTrack;
+                    }
+                    if (nextStageA.plainFallback != null && fallbackPlain == null) {
+                        fallbackPlain = nextStageA.plainFallback;
+                    }
+                    if (hasUsableSyncedLyrics(nextStageA.bestLyrics)) {
+                        winner = nextStageA.bestLyrics;
+                        break;
+                    } else if (winner == null && nextStageA.bestLyrics != null) {
+                        winner = nextStageA.bestLyrics;
+                    }
                 }
             }
-        }
 
-        // Stage B: Regional synced fallback (KuGou KRC/LRC + lrc.red search + NetEase cloudsearch/pc)
-        // Runs ONLY if Stage A yielded no WORD or LINE synced lyrics
-        if (!hasUsableSyncedLyrics(winner)) {
-            LyricsTrackSanitizer.QueryCandidate stageBCand = (canonical != null && !canonical.title.isEmpty())
-                    ? new LyricsTrackSanitizer.QueryCandidate(
-                            canonical.artist, canonical.title, canonical.artist, canonical.title)
-                    : cand0;
-            long stageBDurationMs = (canonical != null && canonical.studioDurationMs > 0L)
-                    ? canonical.studioDurationMs
-                    : durationMs;
-
-            SyncedLyrics stageBWinner = runStageB(track, stageBCand, stageBDurationMs);
-            if (stageBWinner == null && stageBCand != cand0) {
-                // Also try original Candidate 1 if CanonicalTrack missed in regional catalogs
-                stageBWinner = runStageB(track, cand0, durationMs);
-            }
-            if (stageBWinner != null) {
-                winner = stageBWinner;
-            }
-        }
-
-        // Stage C: Plain-text safety net (LRCLIB plainLyrics -> lyrics.ovh)
-        if (winner == null) {
-            if (fallbackPlain != null && !fallbackPlain.trim().isEmpty()) {
-                winner = LyricsFormatParser.parsePlainText(
-                        fallbackPlain, durationMs, track.trackKey,
-                        track.strictTitle, track.strictArtist, track.rawAlbum,
-                        SyncedLyrics.SourceProvider.LRCLIB);
-            } else {
-                LyricsTrackSanitizer.QueryCandidate ovhCand = (canonical != null && !canonical.title.isEmpty())
+            // Stage B: Regional synced fallback (KuGou KRC/LRC + lrc.red search + NetEase cloudsearch/pc)
+            // Runs ONLY if Stage A yielded no WORD or LINE synced lyrics
+            if (!hasUsableSyncedLyrics(winner)) {
+                LyricsTrackSanitizer.QueryCandidate stageBCand = (canonical != null && !canonical.title.isEmpty())
                         ? new LyricsTrackSanitizer.QueryCandidate(
                                 canonical.artist, canonical.title, canonical.artist, canonical.title)
                         : cand0;
-                winner = fetchFromLyricsOvh(track, ovhCand, durationMs);
-            }
-        }
+                long stageBDurationMs = (canonical != null && canonical.studioDurationMs > 0L)
+                        ? canonical.studioDurationMs
+                        : durationMs;
 
-        long latencyMs = monotonicNowMs() - startMs;
-        if (winner != null) {
-            winner = winner.withCanonicalTrackKey(track.trackKey);
-            cache.put(winner);
-            logResolved(winner, true, latencyMs);
-            emitCallback(seq, callback, track.trackKey, winner, true);
-        } else {
-            cache.putNegative(track.trackKey);
-            logSafeD("Lyrics not found: title=\"" + track.strictTitle + "\" artist=\""
-                    + track.strictArtist + "\" mv=" + track.isLikelyMusicVideo
-                    + " candidates=" + candidates.size() + " latency=" + latencyMs + "ms");
-            emitCallback(seq, callback, track.trackKey, null, true);
+                SyncedLyrics stageBWinner = runStageB(track, stageBCand, stageBDurationMs);
+                if (stageBWinner == null && stageBCand != cand0) {
+                    // Also try original Candidate 1 if CanonicalTrack missed in regional catalogs
+                    stageBWinner = runStageB(track, cand0, durationMs);
+                }
+                if (stageBWinner != null) {
+                    winner = stageBWinner;
+                }
+            }
+
+            // Stage C: Plain-text safety net (LRCLIB plainLyrics -> lyrics.ovh)
+            if (winner == null) {
+                if (fallbackPlain != null && !fallbackPlain.trim().isEmpty()) {
+                    winner = LyricsFormatParser.parsePlainText(
+                            fallbackPlain, durationMs, requestedTrackKey,
+                            track.strictTitle, track.strictArtist, track.rawAlbum,
+                            SyncedLyrics.SourceProvider.LRCLIB);
+                } else {
+                    LyricsTrackSanitizer.QueryCandidate ovhCand = (canonical != null && !canonical.title.isEmpty())
+                            ? new LyricsTrackSanitizer.QueryCandidate(
+                                    canonical.artist, canonical.title, canonical.artist, canonical.title)
+                            : cand0;
+                    winner = fetchFromLyricsOvh(track, ovhCand, durationMs);
+                }
+            }
+
+            long latencyMs = monotonicNowMs() - startMs;
+            if (winner != null) {
+                winner = normalizeResultTrackKey(requestedTrackKey, winner);
+                cache.put(winner);
+                logResolved(winner, true, latencyMs);
+                emitFinalToSubscribers(inFlight, winner);
+                emittedFinal = true;
+            } else {
+                cache.putNegative(requestedTrackKey);
+                logSafeD("Lyrics not found: title=\"" + track.strictTitle + "\" artist=\""
+                        + track.strictArtist + "\" mv=" + track.isLikelyMusicVideo
+                        + " candidates=" + candidates.size() + " latency=" + latencyMs + "ms");
+                emitFinalToSubscribers(inFlight, null);
+                emittedFinal = true;
+            }
+        } finally {
+            if (!emittedFinal) {
+                emitFinalToSubscribers(inFlight, null);
+            }
         }
     }
 
@@ -426,13 +533,12 @@ public final class LyricsRepository {
     // =========================================================================
 
     private StageAOutcome runPrimaryStageA(
-            final long seq,
             final LyricsTrackSanitizer.SanitizedTrack track,
             final LyricsTrackSanitizer.QueryCandidate cand,
             final long durationMs,
             final long durationSec,
             final FetchMode mode,
-            final Callback callback,
+            final InFlightFetch inFlight,
             final long pipelineStartMs) {
         final Object stageLock = new Object();
         final SyncedLyrics[] binimumHolder = new SyncedLyrics[1];
@@ -517,28 +623,29 @@ public final class LyricsRepository {
                 // In INSTANT_PROGRESSIVE mode, emit first LINE result immediately (isFinal=false)
                 // and launch a lightweight KuGou KRC WORD-only upgrade in parallel within the same grace window
                 if (mode == FetchMode.INSTANT_PROGRESSIVE && firstLineReadyAtMs[0] >= 0L) {
-                    if (!emittedPreliminaryLine) {
-                        SyncedLyrics interimLine = pickBestLineOnly(
-                                lrcHolder[0] != null ? lrcHolder[0].syncedOrInstrumental : null,
-                                binimumHolder[0],
-                                stage0LyricsHolder[0],
-                                blHolder[0]);
-                        if (interimLine != null) {
-                            emittedPreliminaryLine = true;
-                            SyncedLyrics tagged = interimLine.withCanonicalTrackKey(track.trackKey);
-                            logResolved(tagged, false, monotonicNowMs() - pipelineStartMs);
-                            emitCallback(seq, callback, track.trackKey, tagged, false);
-                        }
+                    SyncedLyrics interimLine = pickBestLineOnly(
+                            lrcHolder[0] != null ? lrcHolder[0].syncedOrInstrumental : null,
+                            binimumHolder[0],
+                            stage0LyricsHolder[0],
+                            blHolder[0]);
+                    if (!emittedPreliminaryLine && interimLine != null) {
+                        emittedPreliminaryLine = true;
+                        SyncedLyrics tagged = normalizeResultTrackKey(track.trackKey, interimLine);
+                        logResolved(tagged, false, monotonicNowMs() - pipelineStartMs);
+                        emitPreliminaryToSubscribers(inFlight, tagged);
                     }
                     if (!kugouUpgradeLaunched[0]) {
                         kugouUpgradeLaunched[0] = true;
                         launchedCount[0]++;
                         final TrackIdentityResolver.CanonicalTrack snapCanon = canonicalHolder[0];
+                        final long refLineDurMs = (interimLine != null && interimLine.durationMs > 0L)
+                                ? interimLine.durationMs
+                                : 0L;
                         final long kugouDurMs = (snapCanon != null && snapCanon.studioDurationMs > 0L)
                                 ? snapCanon.studioDurationMs
-                                : durationMs;
+                                : (refLineDurMs > 0L ? refLineDurMs : durationMs);
                         kugouUpgradeFuture[0] = executor.submit(() -> {
-                            SyncedLyrics krcRes = fetchFromKuGou(track, cand, kugouDurMs, true);
+                            SyncedLyrics krcRes = fetchFromKuGou(track, cand, kugouDurMs, true, refLineDurMs);
                             synchronized (stageLock) {
                                 if (isTrueWordSynced(krcRes)) {
                                     kugouUpgradeHolder[0] = krcRes;
@@ -1344,14 +1451,15 @@ public final class LyricsRepository {
             LyricsTrackSanitizer.SanitizedTrack track,
             LyricsTrackSanitizer.QueryCandidate cand,
             long durationMs) {
-        return fetchFromKuGou(track, cand, durationMs, false);
+        return fetchFromKuGou(track, cand, durationMs, false, 0L);
     }
 
     private SyncedLyrics fetchFromKuGou(
             LyricsTrackSanitizer.SanitizedTrack track,
             LyricsTrackSanitizer.QueryCandidate cand,
             long durationMs,
-            boolean krcWordOnly) {
+            boolean krcWordOnly,
+            long referenceLineDurationMs) {
         String keyword = (cand.cleanArtist.isEmpty()
                 ? cand.cleanTitle
                 : (cand.cleanArtist + " - " + cand.cleanTitle)).trim();
@@ -1428,6 +1536,9 @@ public final class LyricsRepository {
                 SyncedLyrics parsed = LyricsFormatParser.decodeKuGouDownloadJson(
                         dlRes.body, track.trackKey, cand.strictTitle, cand.strictArtist, track.rawAlbum, bestDurMs);
                 if (parsed != null && !parsed.lines.isEmpty()) {
+                    if (!isAcceptableKuGouResult(cand.cleanArtist, cand.cleanTitle, parsed, referenceLineDurationMs)) {
+                        continue;
+                    }
                     if (krcWordOnly) {
                         return isTrueWordSynced(parsed) ? parsed : null;
                     }
@@ -1436,6 +1547,28 @@ public final class LyricsRepository {
             }
         }
         return null;
+    }
+
+    static boolean isAcceptableKuGouResult(
+            String queryArtist,
+            String queryTitle,
+            SyncedLyrics kugouResult,
+            long referenceLineDurationMs) {
+        if (kugouResult == null || kugouResult.lines.isEmpty()) {
+            return false;
+        }
+        // Non-CJK tracks must never accept Chinese-annotated/mistimed KuGou tracks
+        boolean queryHasCjk = SyncedLyrics.containsCjkScript(queryArtist)
+                || SyncedLyrics.containsCjkScript(queryTitle);
+        if (!queryHasCjk && kugouResult.hasCjkLines()) {
+            return false;
+        }
+        // When upgrading an existing Stage A LINE track, reject wrong-edit/live-version duration drift > 8s
+        if (referenceLineDurationMs > 0L && kugouResult.durationMs > 0L
+                && Math.abs(kugouResult.durationMs - referenceLineDurationMs) > KUGOU_UPGRADE_MAX_DURATION_DRIFT_MS) {
+            return false;
+        }
+        return true;
     }
 
     // =========================================================================
@@ -1828,25 +1961,32 @@ public final class LyricsRepository {
         }
     }
 
-    private static int scoreMetadataMatch(
+    static int scoreMetadataMatch(
             String targetTitle, String targetArtist, String candTitle, String candArtist) {
-        if (targetTitle.isEmpty() || candTitle.isEmpty()) {
+        if (targetTitle == null || candTitle == null) {
             return -1;
         }
+        String coreTargetTitle = stripFeaturedFromFoldedTitle(targetTitle);
+        String coreCandTitle = stripFeaturedFromFoldedTitle(candTitle);
+        if (coreTargetTitle.isEmpty() || coreCandTitle.isEmpty()) {
+            return -1;
+        }
+
         int score = 0;
-        if (candTitle.equals(targetTitle)) {
+        if (coreCandTitle.equals(coreTargetTitle)) {
             score += 60;
-        } else if (candTitle.contains(targetTitle) || targetTitle.contains(candTitle)) {
+        } else if ((coreCandTitle.contains(coreTargetTitle) || coreTargetTitle.contains(coreCandTitle))
+                && hasMeaningfulTitleOverlap(coreTargetTitle, coreCandTitle, targetArtist)) {
             score += 35;
         } else {
-            int overlap = tokenOverlapScore(targetTitle, candTitle);
-            if (overlap < 20) {
+            int overlap = tokenOverlapScore(coreTargetTitle, coreCandTitle);
+            if (overlap < 20 || !hasMeaningfulTitleOverlap(coreTargetTitle, coreCandTitle, targetArtist)) {
                 return -1;
             }
             score += overlap;
         }
 
-        if (!targetArtist.isEmpty() && !candArtist.isEmpty()) {
+        if (targetArtist != null && !targetArtist.isEmpty() && candArtist != null && !candArtist.isEmpty()) {
             if (candArtist.equals(targetArtist)) {
                 score += 40;
             } else if (candArtist.contains(targetArtist) || targetArtist.contains(candArtist)) {
@@ -1860,6 +2000,56 @@ public final class LyricsRepository {
             }
         }
         return score;
+    }
+
+    private static String stripFeaturedFromFoldedTitle(String foldedTitle) {
+        if (foldedTitle == null || foldedTitle.isEmpty()) return "";
+        String stripped = FOLDED_FEAT_TAIL_PATTERN.matcher(foldedTitle).replaceAll("").trim();
+        return stripped.isEmpty() ? foldedTitle.trim() : stripped;
+    }
+
+    /**
+     * Ensures title matching is not satisfied purely by artist-name tokens or trivial 1-2 char noise.
+     */
+    private static boolean hasMeaningfulTitleOverlap(
+            String coreTargetTitle, String coreCandTitle, String targetArtist) {
+        String[] ta = coreTargetTitle.split("\\s+");
+        String[] tb = coreCandTitle.split("\\s+");
+        String artistFolded = targetArtist != null ? targetArtist.trim() : "";
+
+        int meaningfulMatches = 0;
+        int nonArtistMatches = 0;
+        for (int i = 0; i < ta.length; i++) {
+            String tok = ta[i];
+            if (tok.isEmpty()) continue;
+            for (int j = 0; j < tb.length; j++) {
+                if (tok.equals(tb[j])) {
+                    meaningfulMatches++;
+                    if (artistFolded.isEmpty() || !containsWholeToken(artistFolded, tok)) {
+                        nonArtistMatches++;
+                    }
+                    break;
+                }
+            }
+        }
+        if (meaningfulMatches == 0) {
+            return false;
+        }
+        // If targetArtist is known and title differs from artist, require at least one non-artist title token match
+        if (!artistFolded.isEmpty() && !coreTargetTitle.equals(artistFolded) && nonArtistMatches == 0) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean containsWholeToken(String haystack, String needle) {
+        String[] parts = haystack.split("\\s+");
+        for (int i = 0; i < parts.length; i++) {
+            if (needle.equals(parts[i])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static int tokenOverlapScore(String a, String b) {

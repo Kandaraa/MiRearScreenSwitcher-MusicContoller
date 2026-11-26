@@ -32,6 +32,7 @@ public final class LyricsOffsetStore {
 
     public static final class OffsetResolution {
         public final long offsetMs;
+        public final long suggestedOffsetMs;
         public final boolean isAutoDetected;
         public final boolean isUserCalibrated;
         public final long durationDeltaMs;
@@ -41,7 +42,18 @@ public final class LyricsOffsetStore {
                 boolean isAutoDetected,
                 boolean isUserCalibrated,
                 long durationDeltaMs) {
+            this(offsetMs, isAutoDetected ? durationDeltaMs : offsetMs,
+                    isAutoDetected, isUserCalibrated, durationDeltaMs);
+        }
+
+        public OffsetResolution(
+                long offsetMs,
+                long suggestedOffsetMs,
+                boolean isAutoDetected,
+                boolean isUserCalibrated,
+                long durationDeltaMs) {
             this.offsetMs = offsetMs;
+            this.suggestedOffsetMs = suggestedOffsetMs;
             this.isAutoDetected = isAutoDetected;
             this.isUserCalibrated = isUserCalibrated;
             this.durationDeltaMs = durationDeltaMs;
@@ -147,7 +159,8 @@ public final class LyricsOffsetStore {
             SavedRecord saved = records.get(offsetKey);
             if (saved != null) {
                 saved.lastUsedMs = System.currentTimeMillis();
-                return new OffsetResolution(saved.offsetMs, false, saved.userCalibrated, saved.offsetMs);
+                return new OffsetResolution(
+                        saved.offsetMs, saved.offsetMs, false, saved.userCalibrated, saved.offsetMs);
             }
         }
 
@@ -155,12 +168,14 @@ public final class LyricsOffsetStore {
         if (isVideoContext && lyrics != null && lyrics.durationMs > 0L) {
             long delta = playerDurationMs - lyrics.durationMs;
             if (delta > AUTO_OFFSET_MIN_DELTA_MS && delta <= AUTO_OFFSET_MAX_DELTA_MS) {
-                long autoOffset = Math.round(delta / 500.0) * 500L;
-                return new OffsetResolution(autoOffset, true, false, autoOffset);
+                long suggestedOffset = Math.round(delta / 500.0) * 500L;
+                // Non-destructive default: keep offsetMs = 0L so outro-heavy official videos stay in sync,
+                // while exposing suggestedOffsetMs for the subtle "Video +Xs · Sync" pill.
+                return new OffsetResolution(0L, suggestedOffset, true, false, delta);
             }
         }
 
-        return new OffsetResolution(0L, false, false, 0L);
+        return new OffsetResolution(0L, 0L, false, false, 0L);
     }
 
     public void save(

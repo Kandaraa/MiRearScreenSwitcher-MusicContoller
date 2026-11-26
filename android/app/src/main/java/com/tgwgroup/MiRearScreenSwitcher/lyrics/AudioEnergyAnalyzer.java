@@ -20,6 +20,8 @@ public final class AudioEnergyAnalyzer {
     private static final int MAX_CAPTURE_SIZE = 256;
     private static final int MAX_CAPTURE_RATE_MHZ = 20_000; // 20 Hz
     static final long LIVE_SIGNAL_STALE_MS = 1500L;
+    static final long VISUALIZER_RETRY_COOLDOWN_MS = 60_000L;
+    private static final long NO_FAILURE_SENTINEL = Long.MIN_VALUE / 2L;
     private static final float DEFAULT_SYNTHETIC_BPM = 112f;
 
     interface PermissionChecker {
@@ -27,6 +29,7 @@ public final class AudioEnergyAnalyzer {
     }
 
     interface VisualizerHandle {
+        boolean isEnabled();
         boolean setEnabled(boolean enabled);
         void release();
     }
@@ -35,17 +38,25 @@ public final class AudioEnergyAnalyzer {
         VisualizerHandle createAndStart(Visualizer.OnDataCaptureListener listener);
     }
 
+    interface MonotonicClock {
+        long nowMs();
+    }
+
     private final FftBeatProcessor fftProcessor = new FftBeatProcessor();
     private final Object liveLock = new Object();
     private final AudioEnergySnapshot currentSnapshot = new AudioEnergySnapshot();
     private final PermissionChecker permissionChecker;
     private final VisualizerFactory visualizerFactory;
+    private final MonotonicClock clock;
 
     private VisualizerHandle visualizerHandle;
     private volatile Context appContext;
     private volatile boolean started = false;
     private volatile boolean liveAudioEnabled = true;
     private volatile boolean visualizerActive = false;
+    private boolean lastObservedPermissionGranted = false;
+    private long lastVisualizerInitFailureMs = NO_FAILURE_SENTINEL;
+    private boolean failureWarningLogged = false;
 
     // Live FFT targets written on Visualizer callback thread, consumed on UI Choreographer thread
     private float liveTargetBass = 0f;
@@ -83,25 +94,35 @@ public final class AudioEnergyAnalyzer {
 
         @Override
         public void onFftDataCapture(Visualizer v, byte[] fft, int samplingRate) {
-            onRawFftCaptured(fft, samplingRate, monotonicNowMs());
+            onRawFftCaptured(fft, samplingRate, clock.nowMs());
         }
     };
 
     public AudioEnergyAnalyzer() {
         this(AudioEnergyAnalyzer::checkAndroidRecordAudioPermission,
-                AudioEnergyAnalyzer::createAndroidVisualizerHandle);
+                AudioEnergyAnalyzer::createAndroidVisualizerHandle,
+                AudioEnergyAnalyzer::monotonicNowMs);
     }
 
     AudioEnergyAnalyzer(PermissionChecker permissionChecker, VisualizerFactory visualizerFactory) {
+        this(permissionChecker, visualizerFactory, AudioEnergyAnalyzer::monotonicNowMs);
+    }
+
+    AudioEnergyAnalyzer(
+            PermissionChecker permissionChecker,
+            VisualizerFactory visualizerFactory,
+            MonotonicClock clock) {
         this.permissionChecker = permissionChecker != null
                 ? permissionChecker
                 : AudioEnergyAnalyzer::checkAndroidRecordAudioPermission;
         this.visualizerFactory = visualizerFactory != null
                 ? visualizerFactory
                 : AudioEnergyAnalyzer::createAndroidVisualizerHandle;
+        this.clock = clock != null ? clock : AudioEnergyAnalyzer::monotonicNowMs;
     }
 
     public void setLiveAudioEnabled(boolean enabled) {
+        boolean wasEnabled = this.liveAudioEnabled;
         this.liveAudioEnabled = enabled;
         if (!enabled) {
             synchronized (liveLock) {
@@ -113,9 +134,16 @@ public final class AudioEnergyAnalyzer {
         // Dynamically re-evaluate RECORD_AUDIO permission and activate Visualizer immediately if started
         Context ctx = this.appContext;
         if (started) {
-            refreshVisualizerState(ctx);
+            refreshVisualizerState(ctx, !wasEnabled);
         } else {
-            hasRecordAudioPermission(ctx);
+            boolean granted = hasRecordAudioPermission(ctx);
+            synchronized (liveLock) {
+                if (granted && !lastObservedPermissionGranted) {
+                    lastVisualizerInitFailureMs = NO_FAILURE_SENTINEL;
+                    failureWarningLogged = false;
+                }
+                lastObservedPermissionGranted = granted;
+            }
         }
     }
 
@@ -143,18 +171,25 @@ public final class AudioEnergyAnalyzer {
 
     /**
      * Starts live Visualizer(0) FFT capture if {@code liveAudioEnabled} is true and
-     * {@link Manifest.permission#RECORD_AUDIO} is currently granted. Re-evaluates permission
-     * dynamically on every call so newly granted permissions take effect without app restart.
+     * {@link Manifest.permission#RECORD_AUDIO} is currently granted.
+     * Idempotent when already running; enforces a 60s failure cooldown on init errors.
      */
     public void start(Context ctx) {
         rememberContext(ctx);
         started = true;
-        refreshVisualizerState(ctx != null ? ctx : this.appContext);
+        refreshVisualizerState(ctx != null ? ctx : this.appContext, false);
     }
 
-    private void refreshVisualizerState(Context ctx) {
+    private void refreshVisualizerState(Context ctx, boolean explicitReEnableToggle) {
         boolean granted = hasRecordAudioPermission(ctx);
         synchronized (liveLock) {
+            boolean permissionJustGranted = granted && !lastObservedPermissionGranted;
+            lastObservedPermissionGranted = granted;
+            if (permissionJustGranted || explicitReEnableToggle) {
+                lastVisualizerInitFailureMs = NO_FAILURE_SENTINEL;
+                failureWarningLogged = false;
+            }
+
             if (!started || !liveAudioEnabled || !granted) {
                 if (!granted && visualizerHandle != null) {
                     releaseVisualizerLocked();
@@ -164,25 +199,51 @@ public final class AudioEnergyAnalyzer {
                 clearLiveTargetsLocked();
                 return;
             }
+
+            // Idempotent fast-path: already active and enabled
             if (visualizerHandle != null) {
+                if (visualizerHandle.isEnabled()) {
+                    visualizerActive = true;
+                    return;
+                }
                 if (visualizerHandle.setEnabled(true)) {
                     visualizerActive = true;
                     return;
                 }
                 releaseVisualizerLocked();
             }
+
+            // 60-second failure cooldown to prevent initCheck failed -3 log/retry spam
+            long now = clock.nowMs();
+            if (lastVisualizerInitFailureMs > (NO_FAILURE_SENTINEL / 2L)
+                    && (now - lastVisualizerInitFailureMs) < VISUALIZER_RETRY_COOLDOWN_MS) {
+                visualizerActive = false;
+                return;
+            }
+
             try {
                 VisualizerHandle created = visualizerFactory.createAndStart(captureListener);
                 if (created != null) {
                     visualizerHandle = created;
                     visualizerActive = true;
+                    lastVisualizerInitFailureMs = NO_FAILURE_SENTINEL;
+                    failureWarningLogged = false;
                 } else {
-                    visualizerActive = false;
+                    recordInitFailureLocked(now, "initCheck");
                 }
             } catch (Throwable t) {
                 releaseVisualizerLocked();
-                logSafeW("Visualizer(0) unavailable, using cadence fallback: " + t.getClass().getSimpleName());
+                recordInitFailureLocked(now, t.getClass().getSimpleName());
             }
+        }
+    }
+
+    private void recordInitFailureLocked(long nowMs, String reason) {
+        visualizerActive = false;
+        lastVisualizerInitFailureMs = nowMs;
+        if (!failureWarningLogged) {
+            failureWarningLogged = true;
+            logSafeW("Visualizer(0) unavailable (" + reason + "), using cadence fallback (60s cooldown)");
         }
     }
 
@@ -499,6 +560,15 @@ public final class AudioEnergyAnalyzer {
             logSafeD("Visualizer(0) started: captureSize=" + captureSize + " rateMhz=" + captureRate);
             return new VisualizerHandle() {
                 @Override
+                public boolean isEnabled() {
+                    try {
+                        return v.getEnabled();
+                    } catch (Throwable ignored) {
+                        return false;
+                    }
+                }
+
+                @Override
                 public boolean setEnabled(boolean enabled) {
                     try {
                         v.setEnabled(enabled);
@@ -519,7 +589,6 @@ public final class AudioEnergyAnalyzer {
                 }
             };
         } catch (Throwable t) {
-            logSafeW("Visualizer(0) unavailable, using cadence fallback: " + t.getClass().getSimpleName());
             return null;
         }
     }

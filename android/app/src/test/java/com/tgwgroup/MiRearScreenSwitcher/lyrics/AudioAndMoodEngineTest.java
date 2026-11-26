@@ -314,9 +314,16 @@ public class AudioAndMoodEngineTest {
                 ctx -> permissionGranted[0],
                 listener -> {
                     createCount[0]++;
+                    final boolean[] enabledState = new boolean[]{true};
                     return new AudioEnergyAnalyzer.VisualizerHandle() {
                         @Override
+                        public boolean isEnabled() {
+                            return enabledState[0];
+                        }
+
+                        @Override
                         public boolean setEnabled(boolean enabled) {
+                            enabledState[0] = enabled;
                             if (enabled) enableCount[0]++;
                             else disableCount[0]++;
                             return true;
@@ -324,6 +331,7 @@ public class AudioAndMoodEngineTest {
 
                         @Override
                         public void release() {
+                            enabledState[0] = false;
                             releaseCount[0]++;
                         }
                     };
@@ -366,6 +374,81 @@ public class AudioAndMoodEngineTest {
         analyzer.release();
         assertFalse(analyzer.isVisualizerReady());
         assertEquals(2, releaseCount[0]);
+    }
+
+    @Test
+    public void testAudioEnergyAnalyzer60SecondFailureCooldownPreventsRetrySpam() {
+        final boolean[] permissionGranted = new boolean[]{true};
+        final long[] fakeNowMs = new long[]{10_000L};
+        final int[] createAttempts = new int[]{0};
+        final boolean[] shouldFailInit = new boolean[]{true};
+
+        AudioEnergyAnalyzer analyzer = new AudioEnergyAnalyzer(
+                ctx -> permissionGranted[0],
+                listener -> {
+                    createAttempts[0]++;
+                    if (shouldFailInit[0]) {
+                        return null; // Simulate Visualizer(0) initCheck failed -3
+                    }
+                    final boolean[] enabledState = new boolean[]{true};
+                    return new AudioEnergyAnalyzer.VisualizerHandle() {
+                        @Override
+                        public boolean isEnabled() {
+                            return enabledState[0];
+                        }
+
+                        @Override
+                        public boolean setEnabled(boolean enabled) {
+                            enabledState[0] = enabled;
+                            return true;
+                        }
+
+                        @Override
+                        public void release() {
+                            enabledState[0] = false;
+                        }
+                    };
+                },
+                () -> fakeNowMs[0]);
+
+        // 1. Initial start fails -> records failure timestamp, createAttempts == 1
+        analyzer.start(null);
+        assertFalse(analyzer.isVisualizerReady());
+        assertEquals(1, createAttempts[0]);
+
+        // 2. Repeated start() calls inside 60s window MUST be suppressed by cooldown
+        fakeNowMs[0] = 20_000L;
+        analyzer.start(null);
+        fakeNowMs[0] = 69_000L; // 59s elapsed (< 60s)
+        analyzer.start(null);
+        assertEquals("Retries within 60s cooldown must be skipped", 1, createAttempts[0]);
+
+        // 3. After 60s elapses, retry is allowed and succeeds once Visualizer recovers
+        shouldFailInit[0] = false;
+        fakeNowMs[0] = 71_000L; // 61s elapsed (>= 60s)
+        analyzer.start(null);
+        assertTrue(analyzer.isVisualizerReady());
+        assertEquals(2, createAttempts[0]);
+
+        // 4. Idempotent start() while already enabled MUST NOT recreate Visualizer
+        analyzer.start(null);
+        assertEquals(2, createAttempts[0]);
+
+        // 5. Permission denied -> granted resets cooldown immediately
+        analyzer.release();
+        shouldFailInit[0] = true;
+        fakeNowMs[0] = 100_000L;
+        analyzer.start(null);
+        assertEquals(3, createAttempts[0]);
+
+        permissionGranted[0] = false;
+        analyzer.start(null); // observe denied
+        shouldFailInit[0] = false;
+        permissionGranted[0] = true;
+        fakeNowMs[0] = 105_000L; // only 5s later, but permission transitioned denied -> granted
+        analyzer.start(null);
+        assertTrue("Permission denied -> granted must reset cooldown immediately", analyzer.isVisualizerReady());
+        assertEquals(4, createAttempts[0]);
     }
 
     private static byte[] makeFftFrame(int size, int bassRe, int midRe, int highRe) {
