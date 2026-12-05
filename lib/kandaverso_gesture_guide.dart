@@ -26,7 +26,7 @@ class KandaVersoGestureGuideSheet extends StatefulWidget {
     this.moodLabel = 'Auto',
   });
 
-  static const int stageCount = 6;
+  static const int stageCount = 7;
 
   @override
   State<KandaVersoGestureGuideSheet> createState() =>
@@ -36,7 +36,7 @@ class KandaVersoGestureGuideSheet extends StatefulWidget {
 class _KandaVersoGestureGuideSheetState
     extends State<KandaVersoGestureGuideSheet>
     with SingleTickerProviderStateMixin {
-  static const Duration _cycleDuration = Duration(seconds: 24);
+  static const Duration _cycleDuration = Duration(seconds: 28);
   static const double _stageSpan = 1.0 / KandaVersoGestureGuideSheet.stageCount;
 
   late final AnimationController _controller;
@@ -156,8 +156,10 @@ class _KandaVersoGestureGuideSheetState
       case 4:
         return _tr(context, 'kv_guide_step_5_short', 'Seek');
       case 5:
+        return _tr(context, 'kv_guide_step_6_short', 'Tracks');
+      case 6:
       default:
-        return _tr(context, 'kv_guide_step_6_short', 'Exit');
+        return _tr(context, 'kv_guide_step_7_short', 'Exit');
     }
   }
 
@@ -190,8 +192,14 @@ class _KandaVersoGestureGuideSheetState
           '5. Hold Left / Right Edges to Seek',
         );
       case 5:
+        return _tr(
+          context,
+          'kv_guide_step_6_title',
+          '6. Tap Bottom Corners for Prev / Next',
+        );
+      case 6:
       default:
-        return _tr(context, 'kv_guide_step_6_title', '6. Tap Top-Right × to Exit');
+        return _tr(context, 'kv_guide_step_7_title', '7. Tap Top-Right × to Exit');
     }
   }
 
@@ -228,10 +236,16 @@ class _KandaVersoGestureGuideSheetState
           'Press and hold the right or left edge (280ms) to scrub forward or backward with the top progress ring.',
         );
       case 5:
-      default:
         return _tr(
           context,
           'kv_guide_step_6_desc',
+          'Tap the subtle bottom-left |< or bottom-right >| corner icons anytime to skip to the previous or next track.',
+        );
+      case 6:
+      default:
+        return _tr(
+          context,
+          'kv_guide_step_7_desc',
           'Tap the minimal × in the top-right corner to return to the rear media controls.',
         );
     }
@@ -689,6 +703,8 @@ class _SimFrame {
   // Zone guide hints
   final bool highlightCenterZone;
   final int highlightSideZone; // -1 = left 25%, +1 = right 25%, 0 = none
+  final int highlightCornerNav; // -1 = bottom-left Prev, +1 = bottom-right Next, 0 = none
+  final double cornerNavBoost; // 0..1 tap brightness boost on active corner icon
 
   // Hand pointer (normalized Display 1 coordinates: x in 0..1, y in 0..1)
   final Offset handPos;
@@ -723,6 +739,8 @@ class _SimFrame {
     required this.topPillHighlight,
     required this.highlightCenterZone,
     required this.highlightSideZone,
+    required this.highlightCornerNav,
+    required this.cornerNavBoost,
     required this.handPos,
     required this.handOpacity,
     required this.handScale,
@@ -760,6 +778,8 @@ class _SimFrame {
     const Offset closeXPos = Offset(0.942, 0.095);
     const Offset rightSeekPos = Offset(0.875, 0.54);
     const Offset leftSeekPos = Offset(0.435, 0.54);
+    const Offset bottomRightNextPos = Offset(0.935, 0.905);
+    const Offset bottomLeftPrevPos = Offset(0.402, 0.905);
     const Offset restPos = Offset(0.76, 0.84);
 
     double lyricsOpacity = 1.0;
@@ -781,6 +801,8 @@ class _SimFrame {
     bool pillHighlight = false;
     bool showCenterZone = false;
     int showSideZone = 0;
+    int showCornerNav = 0;
+    double cornerNavBoost = 0.0;
 
     Offset handPos = restPos;
     double handOpacity = 1.0;
@@ -1008,8 +1030,66 @@ class _SimFrame {
         break;
 
       case 5:
+        // Stage 6: Tap Bottom-Right >| (Next Track) -> Tap Bottom-Left |< (Previous Track)
+        lyricsOpacity = 1.0;
+        if (t < 0.50) {
+          final double p = t / 0.50;
+          showCornerNav = 1;
+          if (p < 0.34) {
+            handPos = _lerpOffset(centerSafe, bottomRightNextPos, _ease(p / 0.34));
+            handOpacity = _ease((p / 0.16).clamp(0.0, 1.0));
+            songProgress = _lerp(0.54, 0.58, p / 0.34);
+            activeWord = 3;
+          } else if (p < 0.68) {
+            final double tp = (p - 0.34) / 0.34;
+            handPos = bottomRightNextPos;
+            handScale = tp < 0.45
+                ? _lerp(1.0, 0.86, tp / 0.45)
+                : _lerp(0.86, 1.0, (tp - 0.45) / 0.55);
+            ripple = tp;
+            ripplePos = bottomRightNextPos;
+            cornerNavBoost = (1.0 - tp).clamp(0.0, 1.0);
+            songProgress = tp < 0.35 ? 0.58 : _lerp(0.05, 0.12, (tp - 0.35) / 0.65);
+            activeWord = tp < 0.35 ? 3 : 0;
+            wordSweep = tp < 0.35 ? 0.8 : ((tp - 0.35) / 0.65).clamp(0.0, 1.0);
+          } else {
+            final double mp = (p - 0.68) / 0.32;
+            handPos = _lerpOffset(bottomRightNextPos, bottomLeftPrevPos, _ease(mp));
+            songProgress = _lerp(0.12, 0.16, mp);
+            activeWord = 1;
+          }
+        } else {
+          final double p = (t - 0.50) / 0.50;
+          showCornerNav = -1;
+          if (p < 0.24) {
+            handPos = bottomLeftPrevPos;
+            songProgress = 0.16;
+            activeWord = 1;
+          } else if (p < 0.68) {
+            final double tp = (p - 0.24) / 0.44;
+            handPos = bottomLeftPrevPos;
+            handScale = tp < 0.45
+                ? _lerp(1.0, 0.86, tp / 0.45)
+                : _lerp(0.86, 1.0, (tp - 0.45) / 0.55);
+            ripple = tp;
+            ripplePos = bottomLeftPrevPos;
+            cornerNavBoost = (1.0 - tp).clamp(0.0, 1.0);
+            songProgress = tp < 0.30 ? 0.16 : _lerp(0.52, 0.56, (tp - 0.30) / 0.70);
+            activeWord = tp < 0.30 ? 1 : 2;
+            wordSweep = 0.6;
+          } else {
+            final double ep = _ease((p - 0.68) / 0.32);
+            handPos = _lerpOffset(bottomLeftPrevPos, restPos, ep);
+            handOpacity = 1.0 - ep;
+            songProgress = 0.56;
+            activeWord = 2;
+          }
+        }
+        break;
+
+      case 6:
       default:
-        // Stage 6: Tap Top-Right × to Exit back to Rear Main Music Widget
+        // Stage 7: Tap Top-Right × to Exit back to Rear Main Music Widget
         songProgress = 0.56;
         if (t < 0.36) {
           final double p = _ease(t / 0.36);
@@ -1056,6 +1136,8 @@ class _SimFrame {
       topPillHighlight: pillHighlight,
       highlightCenterZone: showCenterZone,
       highlightSideZone: showSideZone,
+      highlightCornerNav: showCornerNav,
+      cornerNavBoost: cornerNavBoost,
       handPos: handPos,
       handOpacity: handOpacity.clamp(0.0, 1.0),
       handScale: handScale,
@@ -1138,6 +1220,13 @@ class _Display1ScenePainter extends CustomPainter {
         lyAlpha,
       );
       _paintTopRightMinimalX(canvas, size, lyAlpha);
+      _paintBottomCornerTrackIcons(
+        canvas,
+        size,
+        safeLeft,
+        primary,
+        lyAlpha,
+      );
       if (frame.topPillOpacity > 0.01 && frame.topPillText.isNotEmpty) {
         _paintTopPill(canvas, size, safeCenterX, primary, lyAlpha);
       }
@@ -1556,6 +1645,82 @@ class _Display1ScenePainter extends CustomPainter {
     canvas.drawLine(Offset(cx + r, cy - r + 1), Offset(cx - r, cy + r + 1), shadow);
     canvas.drawLine(Offset(cx - r, cy - r), Offset(cx + r, cy + r), fg);
     canvas.drawLine(Offset(cx + r, cy - r), Offset(cx - r, cy + r), fg);
+  }
+
+  void _paintBottomCornerTrackIcons(
+    Canvas canvas,
+    Size size,
+    double safeLeft,
+    Color accent,
+    double alpha,
+  ) {
+    final double w = size.width;
+    final double h = size.height;
+    final double cy = h * 0.905;
+    final double prevCx = safeLeft + w * 0.035;
+    final double nextCx = w * 0.935;
+    final double halfW = h * 0.024;
+    final double halfH = h * 0.021;
+
+    // Optional soft corner hitbox guide during Stage 6
+    if (frame.highlightCornerNav != 0) {
+      final Rect box = frame.highlightCornerNav < 0
+          ? Rect.fromLTRB(safeLeft - w * 0.01, h * 0.80, safeLeft + w * 0.14, h * 0.985)
+          : Rect.fromLTRB(w * 0.81, h * 0.80, w * 0.985, h * 0.985);
+      final RRect rr = RRect.fromRectAndRadius(box, const Radius.circular(10));
+      canvas.drawRRect(
+        rr,
+        Paint()..color = accent.withValues(alpha: 0.14 * alpha),
+      );
+      canvas.drawRRect(
+        rr,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2
+          ..color = accent.withValues(alpha: 0.50 * alpha),
+      );
+    }
+
+    final double prevAlpha =
+        ((0.17 + (frame.highlightCornerNav < 0 ? 0.55 * frame.cornerNavBoost + 0.18 : 0.0)) *
+                alpha)
+            .clamp(0.0, 1.0);
+    final double nextAlpha =
+        ((0.17 + (frame.highlightCornerNav > 0 ? 0.55 * frame.cornerNavBoost + 0.18 : 0.0)) *
+                alpha)
+            .clamp(0.0, 1.0);
+
+    final Path prevPath = Path()
+      ..moveTo(prevCx - halfW, cy - halfH)
+      ..lineTo(prevCx - halfW, cy + halfH)
+      ..moveTo(prevCx + halfW, cy - halfH)
+      ..lineTo(prevCx - halfW * 0.22, cy)
+      ..lineTo(prevCx + halfW, cy + halfH)
+      ..close();
+
+    final Path nextPath = Path()
+      ..moveTo(nextCx - halfW, cy - halfH)
+      ..lineTo(nextCx + halfW * 0.22, cy)
+      ..lineTo(nextCx - halfW, cy + halfH)
+      ..close()
+      ..moveTo(nextCx + halfW, cy - halfH)
+      ..lineTo(nextCx + halfW, cy + halfH);
+
+    final Paint fgPrev = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..strokeWidth = 1.6
+      ..color = Colors.white.withValues(alpha: prevAlpha);
+    final Paint fgNext = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..strokeWidth = 1.6
+      ..color = Colors.white.withValues(alpha: nextAlpha);
+
+    canvas.drawPath(prevPath, fgPrev);
+    canvas.drawPath(nextPath, fgNext);
   }
 
   void _paintTopPill(

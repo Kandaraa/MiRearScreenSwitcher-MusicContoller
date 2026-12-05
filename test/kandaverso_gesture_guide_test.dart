@@ -4,7 +4,7 @@ import 'package:mrss/kandaverso_gesture_guide.dart';
 
 void main() {
   testWidgets(
-    'KandaVersoGestureGuideSheet renders all 6 stages cleanly and switches on step taps',
+    'KandaVersoGestureGuideSheet renders all 7 stages cleanly and switches on step taps',
     (WidgetTester tester) async {
       await tester.pumpWidget(
         const MaterialApp(
@@ -28,14 +28,15 @@ void main() {
       expect(find.text('1. Open KandaVerso'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      // Pump smoothly across all 6 stages (4s per stage) and verify stage titles & zero exceptions
+      // Pump smoothly across all 7 stages (4s per stage) and verify stage titles & zero exceptions
       const expectedTitles = <String>[
         '1. Open KandaVerso',
         '2. Smart Dual Camera Rings',
         '3. Tap Center to Play / Pause',
         '4. Swipe to Sync & Tap Pill to Reset',
         '5. Hold Left / Right Edges to Seek',
-        '6. Tap Top-Right × to Exit',
+        '6. Tap Bottom Corners for Prev / Next',
+        '7. Tap Top-Right × to Exit',
       ];
 
       for (int i = 0; i < expectedTitles.length; i++) {
@@ -45,7 +46,7 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 350));
         expect(find.text(expectedTitles[i]), findsOneWidget);
-        // Pump mid-stage animation frames (tap, drag trail, hold charge ring, exit fade)
+        // Pump mid-stage animation frames (tap, drag trail, hold charge ring, corner skip, exit fade)
         await tester.pump(const Duration(milliseconds: 1400));
         await tester.pump(const Duration(milliseconds: 1400));
         expect(tester.takeException(), isNull);
@@ -62,7 +63,7 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey<String>('kv_guide_prev')));
       await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('6. Tap Top-Right × to Exit'), findsOneWidget);
+      expect(find.text('7. Tap Top-Right × to Exit'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

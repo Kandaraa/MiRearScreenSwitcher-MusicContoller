@@ -38,8 +38,11 @@ public final class KineticLyricsView extends View {
     private static final long MANUAL_SYNC_PILL_VISIBLE_MS = 3500L;
     private static final long AUTO_OFFSET_PILL_FADE_MS = 900L;
     private static final long PLAY_PAUSE_FLASH_DURATION_MS = 450L;
+    private static final long CORNER_NAV_TAP_FLASH_MS = 220L;
     private static final long HOLD_SEEK_TRIGGER_DELAY_MS = 280L;
     private static final float SIDE_SEEK_ZONE_FRACTION = 0.25f;
+    private static final float CORNER_NAV_HIT_HEIGHT_FRACTION = 0.18f;
+    private static final float CORNER_NAV_HIT_WIDTH_FRACTION = 0.22f;
     private static final float PAUSED_IDLE_ENERGY_EPSILON = 0.002f;
     private static final float DISPLAY1_CORNER_RATIO = 97f / 572f;
 
@@ -102,6 +105,8 @@ public final class KineticLyricsView extends View {
     private final Paint flashBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint flashStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint flashIconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint cornerNavShadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint cornerNavPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private final RectF edgeRect = new RectF();
     private final Path edgeClipPath = new Path();
@@ -113,6 +118,10 @@ public final class KineticLyricsView extends View {
     private final RectF introFillRect = new RectF();
     private final RectF pauseBarRect = new RectF();
     private final Path playIconPath = new Path();
+    private final Path prevIconPath = new Path();
+    private final Path nextIconPath = new Path();
+    private final RectF prevHitRect = new RectF();
+    private final RectF nextHitRect = new RectF();
     private final Matrix glowMatrix = new Matrix();
 
     private final Typeface boldSansTypeface;
@@ -191,9 +200,13 @@ public final class KineticLyricsView extends View {
     private long lastFormattedSeekSec = -1L;
     private String activeSeekPillText = "";
 
-    // Center single-tap Play/Pause translucent flash state
+    // Center single-tap Play/Pause translucent flash state & bottom-corner Prev/Next tap state
     private long playPauseFlashAtMs = -1L;
     private boolean flashShowsPauseIcon = false;
+    private float cornerNavShadowOffsetY = 0f;
+    private boolean cornerNavGeometryValid = false;
+    private long prevTapFlashAtMs = -1L;
+    private long nextTapFlashAtMs = -1L;
 
     // Playback clock state
     private long lastKnownPositionMs = 0L;
@@ -219,6 +232,8 @@ public final class KineticLyricsView extends View {
     private Runnable onAutoOffsetPillClickListener;
     private OnSyncOffsetChangedListener onSyncOffsetChangedListener;
     private Runnable onPlayPauseTapListener;
+    private Runnable onPreviousTrackTapListener;
+    private Runnable onNextTrackTapListener;
     private OnSeekCommittedListener onSeekCommittedListener;
 
     private final Runnable holdSeekActivateRunnable = new Runnable() {
@@ -266,8 +281,12 @@ public final class KineticLyricsView extends View {
             boolean pillAnimating = isScrubbingSync || isHoldSeeking || (!autoOffsetPillText.isEmpty()
                     && autoOffsetShownAtMs >= 0L
                     && (nowMs - autoOffsetShownAtMs) < syncPillVisibleDurationMs);
-            boolean flashAnimating = playPauseFlashAtMs >= 0L
-                    && (nowMs - playPauseFlashAtMs) < PLAY_PAUSE_FLASH_DURATION_MS;
+            boolean flashAnimating = (playPauseFlashAtMs >= 0L
+                    && (nowMs - playPauseFlashAtMs) < PLAY_PAUSE_FLASH_DURATION_MS)
+                    || (prevTapFlashAtMs >= 0L
+                    && (nowMs - prevTapFlashAtMs) < CORNER_NAV_TAP_FLASH_MS)
+                    || (nextTapFlashAtMs >= 0L
+                    && (nowMs - nextTapFlashAtMs) < CORNER_NAV_TAP_FLASH_MS);
             boolean stillDecaying = frameSnapshot.overall > PAUSED_IDLE_ENERGY_EPSILON
                     || frameSnapshot.beatImpulse > PAUSED_IDLE_ENERGY_EPSILON
                     || frameState.lineTransition < 0.999f
@@ -370,6 +389,21 @@ public final class KineticLyricsView extends View {
         flashStrokePaint.setStrokeWidth(dp(1.5f));
         flashIconPaint.setStyle(Paint.Style.FILL);
         flashIconPaint.setColor(Color.WHITE);
+
+        // Matched to RearMediaShadeController.CloseIconDrawable (17% translucent white + subtle drop shadow)
+        float navStroke = Math.max(1.35f, 1.55f * density);
+        cornerNavShadowOffsetY = 0.8f * density;
+        cornerNavShadowPaint.setColor(0x18000000);
+        cornerNavShadowPaint.setStyle(Paint.Style.STROKE);
+        cornerNavShadowPaint.setStrokeCap(Paint.Cap.ROUND);
+        cornerNavShadowPaint.setStrokeJoin(Paint.Join.ROUND);
+        cornerNavShadowPaint.setStrokeWidth(navStroke + 1.2f * density);
+
+        cornerNavPaint.setColor(0x2BFFFFFF);
+        cornerNavPaint.setStyle(Paint.Style.STROKE);
+        cornerNavPaint.setStrokeCap(Paint.Cap.ROUND);
+        cornerNavPaint.setStrokeJoin(Paint.Join.ROUND);
+        cornerNavPaint.setStrokeWidth(navStroke);
     }
 
     // =========================================================================
@@ -389,6 +423,7 @@ public final class KineticLyricsView extends View {
         safeTopPx = Math.max(0, topPx);
         safeRightPx = Math.max(0, rightPx);
         safeBottomPx = Math.max(0, bottomPx);
+        recomputeCornerNavGeometry(getWidth(), getHeight());
         invalidateCachedLayouts();
         invalidate();
     }
@@ -573,6 +608,14 @@ public final class KineticLyricsView extends View {
         this.onPlayPauseTapListener = listener;
     }
 
+    public void setOnPreviousTrackTapListener(Runnable listener) {
+        this.onPreviousTrackTapListener = listener;
+    }
+
+    public void setOnNextTrackTapListener(Runnable listener) {
+        this.onNextTrackTapListener = listener;
+    }
+
     public void setOnSeekCommittedListener(OnSeekCommittedListener listener) {
         this.onSeekCommittedListener = listener;
     }
@@ -635,6 +678,7 @@ public final class KineticLyricsView extends View {
         edgeRect.set(0f, 0f, w, h);
         edgeClipPath.addRoundRect(edgeRect, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW);
         recomputeCameraRingRects(w, h);
+        recomputeCornerNavGeometry(w, h);
         rebuildEdgeGradient();
         invalidateCachedLayouts();
     }
@@ -660,6 +704,10 @@ public final class KineticLyricsView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         int w = getWidth();
+        int h = getHeight();
+        if (!cornerNavGeometryValid && w > 0 && h > 0) {
+            recomputeCornerNavGeometry(w, h);
+        }
         float safeLeft = Math.max(safeLeftPx, ringClearanceLeftPx);
         float safeRight = Math.max(safeLeft + dp(40f), w - Math.max(safeRightPx, ringClearanceRightInsetPx));
         float safeWidth = safeRight - safeLeft;
@@ -674,8 +722,13 @@ public final class KineticLyricsView extends View {
                 isScrubbingSync = false;
                 cancelHoldSeek();
 
+                boolean inBottomCornerNav = cornerNavGeometryValid
+                        && (prevHitRect.contains(downX, downY) || nextHitRect.contains(downX, downY));
+
                 // Arm Option A press-and-hold seek if touch lands inside left 25% or right 25% of safe area
-                if (resolveEffectiveDurationMs() > 0L
+                // (excluding the bottom-left / bottom-right track-skip corner hitboxes)
+                if (!inBottomCornerNav
+                        && resolveEffectiveDurationMs() > 0L
                         && !(autoOffsetPillVisibleThisFrame && pillRect.contains(downX, downY))) {
                     if (downX >= safeLeft && downX < leftZoneEnd) {
                         pendingHoldSeekDirection = -1;
@@ -799,7 +852,33 @@ public final class KineticLyricsView extends View {
                         return true;
                     }
 
-                    // 2. Single tap strictly inside the CENTER 50% zone toggles Play / Pause
+                    // 2. Bottom-left corner tap -> Previous track (checked before Play/Pause fallback)
+                    if (cornerNavGeometryValid && prevHitRect.contains(upX, upY)) {
+                        prevTapFlashAtMs = monotonicNowMs();
+                        if (onPreviousTrackTapListener != null) {
+                            onPreviousTrackTapListener.run();
+                        }
+                        if (renderingRequested) {
+                            postNextChoreographerFrame();
+                        }
+                        invalidate();
+                        return true;
+                    }
+
+                    // 3. Bottom-right corner tap -> Next track (checked before Play/Pause fallback)
+                    if (cornerNavGeometryValid && nextHitRect.contains(upX, upY)) {
+                        nextTapFlashAtMs = monotonicNowMs();
+                        if (onNextTrackTapListener != null) {
+                            onNextTrackTapListener.run();
+                        }
+                        if (renderingRequested) {
+                            postNextChoreographerFrame();
+                        }
+                        invalidate();
+                        return true;
+                    }
+
+                    // 4. Single tap strictly inside the CENTER 50% zone toggles Play / Pause
                     if (upX >= leftZoneEnd && upX <= rightZoneStart && upY >= safeTopPx + dp(28f)) {
                         long now = monotonicNowMs();
                         // Flash the target action icon (paused -> play triangle; playing -> pause bars)
@@ -963,13 +1042,16 @@ public final class KineticLyricsView extends View {
             }
         }
 
-        // 4. Subtle bottom grey footer (resolved algorithm title + optional provider attribution)
+        // 4. Subtle bottom grey footer (ellipsized with clearance for bottom-corner Prev/Next icons)
         if (!rawFooterText.isEmpty()) {
-            ensureEllipsizedFooter(Math.max(dp(40f), safeWidth - dp(12f)));
+            ensureEllipsizedFooter(Math.max(dp(40f), safeWidth - dp(76f)));
             if (!cachedEllipsizedFooterText.isEmpty()) {
                 canvas.drawText(cachedEllipsizedFooterText, safeCenterX, safeBottom - dp(2f), attributionPaint);
             }
         }
+
+        // 4b. Subtle bottom-left (Previous |<) & bottom-right (Next >|) corner icons
+        drawBottomCornerTrackControls(canvas);
 
         // 5. Top transient pill (active Hold-Seek time preview OR Sync offset pill)
         if (isHoldSeeking && !activeSeekPillText.isEmpty()) {
@@ -1155,8 +1237,94 @@ public final class KineticLyricsView extends View {
                 || Math.abs(nextRightInset - ringClearanceRightInsetPx) > 0.5f) {
             ringClearanceLeftPx = nextLeft;
             ringClearanceRightInsetPx = nextRightInset;
+            recomputeCornerNavGeometry(viewW, getHeight());
             invalidateCachedLayouts();
+        } else if (viewW > 0 && getHeight() > 0) {
+            recomputeCornerNavGeometry(viewW, getHeight());
         }
+    }
+
+    /**
+     * Computes bottom-left (Previous |<) and bottom-right (Next >|) corner icon paths and touch hitboxes.
+     * Pre-builds reusable {@link Path} and {@link RectF} fields so {@link #onDraw(Canvas)} allocates zero objects.
+     * Honors 180° orientation mirroring ({@code cameraOnLeft == false}) so Previous always stays visual bottom-left
+     * and Next always stays visual bottom-right, clear of both the dual-camera cutout and the 97px curved bezel.
+     */
+    private void recomputeCornerNavGeometry(int w, int h) {
+        if (w <= 0 || h <= 0) {
+            cornerNavGeometryValid = false;
+            return;
+        }
+        float safeLeft = Math.max(safeLeftPx, ringClearanceLeftPx);
+        float safeRight = Math.max(safeLeft + dp(40f), w - Math.max(safeRightPx, ringClearanceRightInsetPx));
+        float safeWidth = safeRight - safeLeft;
+
+        // Visual icon centers sit cleanly inside the bottom ~10% band, mirroring the top X close button inset
+        float iconCenterY = h - dp(24f);
+        float prevCx = cameraOnLeft ? (safeLeft + dp(14f)) : dp(28f);
+        float nextCx = cameraOnLeft ? (w - dp(28f)) : (safeRight - dp(14f));
+
+        // Comfortable thumb hitboxes: bottom 18% height x 22% usable width (clamped <24% so never overlapping center 50%)
+        float hitTop = h * (1f - CORNER_NAV_HIT_HEIGHT_FRACTION);
+        float cornerHitW = Math.min(safeWidth * 0.24f, Math.max(dp(64f), safeWidth * CORNER_NAV_HIT_WIDTH_FRACTION));
+        if (cameraOnLeft) {
+            prevHitRect.set(Math.max(0f, safeLeft - dp(12f)), hitTop, safeLeft + cornerHitW, h);
+            nextHitRect.set(safeRight - cornerHitW, hitTop, w, h);
+        } else {
+            prevHitRect.set(0f, hitTop, safeLeft + cornerHitW, h);
+            nextHitRect.set(safeRight - cornerHitW, hitTop, Math.min(w, safeRight + dp(12f)), h);
+        }
+
+        // Pre-build crisp minimal geometric paths matching CloseIconDrawable's ~10dp glyph scale
+        float halfW = dp(5.2f);
+        float halfH = dp(4.6f);
+
+        prevIconPath.reset();
+        prevIconPath.moveTo(prevCx - halfW, iconCenterY - halfH);
+        prevIconPath.lineTo(prevCx - halfW, iconCenterY + halfH);
+        prevIconPath.moveTo(prevCx + halfW, iconCenterY - halfH);
+        prevIconPath.lineTo(prevCx - halfW * 0.22f, iconCenterY);
+        prevIconPath.lineTo(prevCx + halfW, iconCenterY + halfH);
+        prevIconPath.close();
+
+        nextIconPath.reset();
+        nextIconPath.moveTo(nextCx - halfW, iconCenterY - halfH);
+        nextIconPath.lineTo(nextCx + halfW * 0.22f, iconCenterY);
+        nextIconPath.lineTo(nextCx - halfW, iconCenterY + halfH);
+        nextIconPath.close();
+        nextIconPath.moveTo(nextCx + halfW, iconCenterY - halfH);
+        nextIconPath.lineTo(nextCx + halfW, iconCenterY + halfH);
+
+        cornerNavGeometryValid = true;
+    }
+
+    private void drawBottomCornerTrackControls(Canvas canvas) {
+        if (!cornerNavGeometryValid) return;
+        long nowMs = monotonicNowMs();
+        drawCornerNavIcon(canvas, prevIconPath, prevTapFlashAtMs, nowMs);
+        drawCornerNavIcon(canvas, nextIconPath, nextTapFlashAtMs, nowMs);
+    }
+
+    private void drawCornerNavIcon(Canvas canvas, Path iconPath, long tapFlashAtMs, long nowMs) {
+        float boost = 0f;
+        if (tapFlashAtMs >= 0L) {
+            long elapsed = nowMs - tapFlashAtMs;
+            if (elapsed >= 0L && elapsed < CORNER_NAV_TAP_FLASH_MS) {
+                float inv = 1f - ((float) elapsed / (float) CORNER_NAV_TAP_FLASH_MS);
+                boost = inv * inv;
+            }
+        }
+        // Base 17% opacity (0x2B = 43/255) matching top-right X button; gentle pulse on tap
+        int fgAlpha = Math.round(43f + 135f * boost);
+        int shAlpha = Math.round(24f + 40f * boost);
+        cornerNavShadowPaint.setAlpha(shAlpha);
+        cornerNavPaint.setAlpha(fgAlpha);
+
+        canvas.save();
+        canvas.translate(0f, cornerNavShadowOffsetY);
+        canvas.drawPath(iconPath, cornerNavShadowPaint);
+        canvas.restore();
+        canvas.drawPath(iconPath, cornerNavPaint);
     }
 
     private void drawAmbientEdgeGlow(Canvas canvas, int w, int h) {

@@ -1132,6 +1132,16 @@ public class RearMediaShadeController {
                 host.onPlayPause();
             }
         });
+        kineticLyricsView.setOnPreviousTrackTapListener(() -> {
+            if (!destroyed && host != null) {
+                host.onSkipPrevious();
+            }
+        });
+        kineticLyricsView.setOnNextTrackTapListener(() -> {
+            if (!destroyed && host != null) {
+                host.onSkipNext();
+            }
+        });
         kineticLyricsView.setOnSeekCommittedListener(targetMs -> {
             if (destroyed || host == null) return;
             host.onSeekTo(targetMs);

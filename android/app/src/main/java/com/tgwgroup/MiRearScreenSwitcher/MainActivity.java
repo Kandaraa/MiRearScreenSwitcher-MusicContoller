@@ -796,6 +796,24 @@ public class MainActivity extends FlutterActivity {
                         }
                         break;
                     }
+
+                    case "openUrl": {
+                        try {
+                            String url = call.argument("url");
+                            if (url == null || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+                                result.error("INVALID_URL", "Invalid URL", null);
+                                break;
+                            }
+                            Intent intent = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(intent);
+                            result.success(true);
+                        } catch (Exception e) {
+                            Log.e(TAG, "Failed to open external URL", e);
+                            result.error("ERROR", e.getMessage(), null);
+                        }
+                        break;
+                    }
                     
                     case "ensureTaskServiceConnected": {
                         // 确保TaskService连接正常（不阻塞UI线程）

@@ -1494,7 +1494,7 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
                         Text(
                           _tr(
                             'kv_guide_button_sub',
-                            'Animated 6-step Display 1 walkthrough',
+                            'Animated 7-step Display 1 walkthrough',
                           ),
                           style: const TextStyle(
                             fontSize: 11.5,
