@@ -155,6 +155,8 @@ public class NotificationService extends NotificationListenerService {
     private final Map<String, CachedAppInfo> appInfoCache = new ConcurrentHashMap<>();
     private long lastWakeDisplayCommandMs = 0L;
     private Runnable pendingMediaRemovalRefreshRunnable = null;
+    private String lastPrefetchedLyricsTrackKey = null;
+    private Runnable pendingLyricsPrefetchRunnable = null;
 
     private static final class MediaControllerEntry {
         final MediaController controller;
@@ -1513,11 +1515,16 @@ public class NotificationService extends NotificationListenerService {
         }
         final String artist = rawArtist != null ? rawArtist : "";
 
+        String rawAlbum = (metadata != null) ? metadata.getString(MediaMetadata.METADATA_KEY_ALBUM) : null;
+        final String album = rawAlbum != null ? rawAlbum.trim() : "";
+
         long rawDuration = 0L;
         if (metadata != null && metadata.containsKey(MediaMetadata.METADATA_KEY_DURATION)) {
             rawDuration = Math.max(0L, metadata.getLong(MediaMetadata.METADATA_KEY_DURATION));
         }
         final long durationMs = rawDuration;
+
+        scheduleLyricsPrefetchIfTrackChanged(title, artist, album, durationMs);
 
         final boolean stateOrTitleChanged = !title.equals(lastMediaTitle) || currentState != lastPlaybackState;
         lastMediaTitle = title;
@@ -1547,6 +1554,7 @@ public class NotificationService extends NotificationListenerService {
                     pkgName,
                     title,
                     artist,
+                    album,
                     appInfo.label,
                     artwork,
                     appInfo.icon,
@@ -1903,7 +1911,79 @@ public class NotificationService extends NotificationListenerService {
         }
     }
 
+    private void scheduleLyricsPrefetchIfTrackChanged(
+            final String title,
+            final String artist,
+            final String album,
+            final long durationMs) {
+        if (!smartMediaEnabled
+                || !com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.isLyricsEnabled(this)
+                || title == null
+                || title.trim().isEmpty()
+                || "Unknown".equals(title)) {
+            return;
+        }
+        final com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsTrackSanitizer.SanitizedTrack sanitized =
+                com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsTrackSanitizer.sanitize(title, artist, album);
+        final String canonicalKey = sanitized.trackKey;
+        if (sanitized.cleanTitle.isEmpty() || canonicalKey.isEmpty()) {
+            return;
+        }
+        if (canonicalKey.equals(lastPrefetchedLyricsTrackKey)) {
+            return;
+        }
+        // Skip scheduling a network prefetch if a WORD-synced result is already cached for this canonical key
+        try {
+            com.tgwgroup.MiRearScreenSwitcher.lyrics.SyncedLyrics existing =
+                    com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
+                            .getInstance(this)
+                            .getCachedLyrics(title, artist, album, durationMs);
+            if (existing != null
+                    && !existing.isInstrumental
+                    && existing.syncLevel == com.tgwgroup.MiRearScreenSwitcher.lyrics.SyncedLyrics.SyncLevel.WORD) {
+                lastPrefetchedLyricsTrackKey = canonicalKey;
+                return;
+            }
+        } catch (Throwable ignored) {}
+
+        if (pendingLyricsPrefetchRunnable != null) {
+            mediaMainHandler.removeCallbacks(pendingLyricsPrefetchRunnable);
+        }
+        pendingLyricsPrefetchRunnable = () -> {
+            pendingLyricsPrefetchRunnable = null;
+            if (!smartMediaEnabled
+                    || !com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.isLyricsEnabled(
+                            NotificationService.this)) {
+                return;
+            }
+            if (canonicalKey.equals(lastPrefetchedLyricsTrackKey)) return;
+            lastPrefetchedLyricsTrackKey = canonicalKey;
+            try {
+                com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository.FetchMode fetchMode =
+                        com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.getFetchMode(
+                                NotificationService.this);
+                com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
+                        .getInstance(NotificationService.this)
+                        .fetchLyricsAsync(
+                                title,
+                                artist,
+                                album,
+                                durationMs,
+                                fetchMode,
+                                (trackKey, lyrics, isFinal) -> {
+                                    // Non-invasive prefetch: LyricsRepository handles caching & MRSS_Lyrics logging
+                                });
+            } catch (Throwable ignored) {}
+        };
+        mediaMainHandler.postDelayed(pendingLyricsPrefetchRunnable, 600L);
+    }
+
     public void hideMediaWidget() {
+        if (pendingLyricsPrefetchRunnable != null) {
+            mediaMainHandler.removeCallbacks(pendingLyricsPrefetchRunnable);
+            pendingLyricsPrefetchRunnable = null;
+        }
+        lastPrefetchedLyricsTrackKey = null;
         if (pendingMediaRemovalRefreshRunnable != null) {
             mediaMainHandler.removeCallbacks(pendingMediaRemovalRefreshRunnable);
             pendingMediaRemovalRefreshRunnable = null;
@@ -1959,6 +2039,11 @@ public class NotificationService extends NotificationListenerService {
                 mediaSessionManager.removeOnActiveSessionsChangedListener(sessionsChangedListener);
             }
             unregisterAllMediaCallbacks();
+            if (pendingLyricsPrefetchRunnable != null) {
+                mediaMainHandler.removeCallbacks(pendingLyricsPrefetchRunnable);
+                pendingLyricsPrefetchRunnable = null;
+            }
+            lastPrefetchedLyricsTrackKey = null;
             if (pendingMediaRemovalRefreshRunnable != null) {
                 mediaMainHandler.removeCallbacks(pendingMediaRemovalRefreshRunnable);
                 pendingMediaRemovalRefreshRunnable = null;

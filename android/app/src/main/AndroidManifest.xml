@@ -6,8 +6,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <!-- Overlay权限（用于保持背屏常亮Activity可见 + 录屏悬浮窗） -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
-    <!-- 录屏权限（Android 10+可能需要） -->
+    <!-- 录屏与音频可视化权限 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <!-- 前台服务权限 (Android 9+) -->

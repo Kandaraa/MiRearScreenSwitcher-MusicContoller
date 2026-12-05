@@ -17,7 +17,6 @@ package com.tgwgroup.MiRearScreenSwitcher;
 
 import android.Manifest;
 import android.content.ComponentName;
-import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
@@ -40,6 +39,8 @@ public class MainActivity extends FlutterActivity {
     private static final String TAG = "MainActivity";
     private static final int NOTIFICATION_PERMISSION_REQUEST_CODE = 1001;
     private static final int LOCAL_NETWORK_PERMISSION_REQUEST_CODE = 1002;
+    private static final int RECORD_AUDIO_PERMISSION_REQUEST_CODE = 1003;
+    private MethodChannel.Result pendingRecordAudioResult;
 
     /**
      * Adjustment #4: Uses raw string literal "android.permission.ACCESS_LOCAL_NETWORK" and
@@ -374,6 +375,7 @@ public class MainActivity extends FlutterActivity {
         
         // 清除静态实例
         currentInstance = null;
+        pendingRecordAudioResult = null;
         
         TaskServiceManager.getInstance(this).removeListener(backendListener);
         Shizuku.removeBinderReceivedListener(binderReceivedListener);
@@ -791,6 +793,24 @@ public class MainActivity extends FlutterActivity {
                         } catch (Exception e) {
                             Log.e(TAG, "Failed to open QQ group page", e);
                             result.error("ERROR", "打开失败: " + e.getMessage(), null);
+                        }
+                        break;
+                    }
+
+                    case "openUrl": {
+                        try {
+                            String url = call.argument("url");
+                            if (url == null || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+                                result.error("INVALID_URL", "Invalid URL", null);
+                                break;
+                            }
+                            Intent intent = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(intent);
+                            result.success(true);
+                        } catch (Exception e) {
+                            Log.e(TAG, "Failed to open external URL", e);
+                            result.error("ERROR", e.getMessage(), null);
                         }
                         break;
                     }
@@ -1298,11 +1318,213 @@ public class MainActivity extends FlutterActivity {
                         }
                         break;
                     }
+
+                    case "getLyricsSettings": {
+                        try {
+                            result.success(buildLyricsSettingsMap());
+                        } catch (Exception e) {
+                            Log.e(TAG, "Failed to load lyrics settings", e);
+                            result.error("ERROR", e.getMessage(), null);
+                        }
+                        break;
+                    }
+
+                    case "updateLyricsSettings": {
+                        try {
+                            @SuppressWarnings("unchecked")
+                            java.util.Map<String, Object> updates =
+                                    (call.arguments instanceof java.util.Map)
+                                            ? (java.util.Map<String, Object>) call.arguments
+                                            : null;
+                            com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.Snapshot updated =
+                                    com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences
+                                            .updateFromMap(this, updates);
+                            result.success(updated.toMap());
+                        } catch (Exception e) {
+                            Log.e(TAG, "Failed to update lyrics settings", e);
+                            result.error("ERROR", e.getMessage(), null);
+                        }
+                        break;
+                    }
+
+                    case "resetCameraRings": {
+                        try {
+                            com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.Snapshot updated =
+                                    com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences
+                                            .resetCameraRings(this);
+                            result.success(updated.toMap());
+                        } catch (Exception e) {
+                            Log.e(TAG, "Failed to reset camera rings", e);
+                            result.error("ERROR", e.getMessage(), null);
+                        }
+                        break;
+                    }
+
+                    case "requestRecordAudioPermission": {
+                        try {
+                            boolean alreadyGranted = ContextCompat.checkSelfPermission(
+                                    this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+                            if (alreadyGranted) {
+                                result.success(true);
+                                break;
+                            }
+                            if (pendingRecordAudioResult != null) {
+                                try {
+                                    pendingRecordAudioResult.success(false);
+                                } catch (Throwable ignored) {}
+                            }
+                            pendingRecordAudioResult = result;
+                            ActivityCompat.requestPermissions(
+                                    this,
+                                    new String[]{Manifest.permission.RECORD_AUDIO},
+                                    RECORD_AUDIO_PERMISSION_REQUEST_CODE);
+                        } catch (Exception e) {
+                            pendingRecordAudioResult = null;
+                            Log.e(TAG, "Failed to request RECORD_AUDIO permission", e);
+                            result.error("ERROR", e.getMessage(), null);
+                        }
+                        break;
+                    }
+
+                    case "clearLyricsCache": {
+                        taskCallExecutor.execute(() -> {
+                            try {
+                                int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
+                                        .getInstance(MainActivity.this)
+                                        .clearLyricsCache();
+                                runOnUiThread(() -> result.success(remaining));
+                            } catch (Exception e) {
+                                Log.e(TAG, "Failed to clear lyrics cache", e);
+                                runOnUiThread(() -> result.error("ERROR", e.getMessage(), null));
+                            }
+                        });
+                        break;
+                    }
+
+                    case "clearSavedSyncOffsets": {
+                        taskCallExecutor.execute(() -> {
+                            try {
+                                int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore
+                                        .clearAll(MainActivity.this);
+                                runOnUiThread(() -> result.success(remaining));
+                            } catch (Exception e) {
+                                Log.e(TAG, "Failed to clear saved sync offsets", e);
+                                runOnUiThread(() -> result.error("ERROR", e.getMessage(), null));
+                            }
+                        });
+                        break;
+                    }
+
+                    case "getCachedLyricsList": {
+                        taskCallExecutor.execute(() -> {
+                            try {
+                                java.util.List<com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsDiskCache.CacheEntrySummary> entries =
+                                        com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
+                                                .getInstance(MainActivity.this)
+                                                .listCachedTracks();
+                                java.util.List<java.util.Map<String, Object>> payload =
+                                        new java.util.ArrayList<>(entries.size());
+                                for (com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsDiskCache.CacheEntrySummary e : entries) {
+                                    java.util.Map<String, Object> item = new java.util.HashMap<>();
+                                    item.put("cacheKey", e.cacheKey);
+                                    item.put("title", e.title);
+                                    item.put("artist", e.artist);
+                                    item.put("source", e.source);
+                                    item.put("syncType", e.syncType);
+                                    item.put("lineCount", e.lineCount);
+                                    item.put("cachedAtMs", e.cachedAtMs);
+                                    payload.add(item);
+                                }
+                                runOnUiThread(() -> result.success(payload));
+                            } catch (Exception e) {
+                                Log.e(TAG, "Failed to list cached lyrics", e);
+                                runOnUiThread(() -> result.error("ERROR", e.getMessage(), null));
+                            }
+                        });
+                        break;
+                    }
+
+                    case "deleteCachedLyric": {
+                        final String cacheKey = call.argument("cacheKey");
+                        taskCallExecutor.execute(() -> {
+                            try {
+                                int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
+                                        .getInstance(MainActivity.this)
+                                        .deleteCachedTrack(cacheKey);
+                                runOnUiThread(() -> result.success(remaining));
+                            } catch (Exception e) {
+                                Log.e(TAG, "Failed to delete cached lyric", e);
+                                runOnUiThread(() -> result.error("ERROR", e.getMessage(), null));
+                            }
+                        });
+                        break;
+                    }
+
+                    case "getSavedOffsetsList": {
+                        taskCallExecutor.execute(() -> {
+                            try {
+                                java.util.List<com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore.OffsetEntrySummary> entries =
+                                        com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore
+                                                .listEntries(MainActivity.this);
+                                java.util.List<java.util.Map<String, Object>> payload =
+                                        new java.util.ArrayList<>(entries.size());
+                                for (com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore.OffsetEntrySummary e : entries) {
+                                    java.util.Map<String, Object> item = new java.util.HashMap<>();
+                                    item.put("offsetKey", e.offsetKey);
+                                    item.put("trackKey", e.trackKey);
+                                    item.put("displayTitle", e.displayTitle);
+                                    item.put("packageName", e.packageName);
+                                    item.put("appLabel", e.appLabel);
+                                    item.put("offsetMs", e.offsetMs);
+                                    item.put("displayLeadMs", e.displayLeadMs);
+                                    item.put("updatedAtMs", e.updatedAtMs);
+                                    payload.add(item);
+                                }
+                                runOnUiThread(() -> result.success(payload));
+                            } catch (Exception e) {
+                                Log.e(TAG, "Failed to list saved sync offsets", e);
+                                runOnUiThread(() -> result.error("ERROR", e.getMessage(), null));
+                            }
+                        });
+                        break;
+                    }
+
+                    case "deleteSavedOffset": {
+                        final String offsetKey = call.argument("offsetKey");
+                        taskCallExecutor.execute(() -> {
+                            try {
+                                int remaining = com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore
+                                        .deleteEntry(MainActivity.this, offsetKey);
+                                runOnUiThread(() -> result.success(remaining));
+                            } catch (Exception e) {
+                                Log.e(TAG, "Failed to delete saved sync offset", e);
+                                runOnUiThread(() -> result.error("ERROR", e.getMessage(), null));
+                            }
+                        });
+                        break;
+                    }
                     
                     default:
                         result.notImplemented();
                 }
             });
+    }
+
+    private java.util.Map<String, Object> buildLyricsSettingsMap() {
+        com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.Snapshot snap =
+                com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsPreferences.load(this);
+        java.util.Map<String, Object> map = snap.toMap();
+        boolean hasRecordAudio = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        map.put("hasRecordAudioPermission", hasRecordAudio);
+        map.put("cachedTracksCount",
+                com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsRepository
+                        .getInstance(this)
+                        .getCachedTracksCount());
+        map.put("savedOffsetsCount",
+                com.tgwgroup.MiRearScreenSwitcher.lyrics.LyricsOffsetStore
+                        .getSavedCount(this));
+        return map;
     }
     
     @Override
@@ -1312,6 +1534,16 @@ public class MainActivity extends FlutterActivity {
         if (requestCode == NOTIFICATION_PERMISSION_REQUEST_CODE) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             } else {
+            }
+        } else if (requestCode == RECORD_AUDIO_PERMISSION_REQUEST_CODE) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            MethodChannel.Result cb = pendingRecordAudioResult;
+            pendingRecordAudioResult = null;
+            if (cb != null) {
+                try {
+                    cb.success(granted);
+                } catch (Throwable ignored) {}
             }
         }
     }

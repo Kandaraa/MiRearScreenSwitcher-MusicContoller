@@ -24,14 +24,19 @@
         <item name="android:backgroundDimEnabled">false</item>
     </style>
 
-    <!-- V3.7: 背屏原生灵动媒体半透明无动画主题（支持透明下滑展开与上滑露底） -->
+    <!-- V3.7: 背屏原生灵动媒体半透明无动画主题（支持全屏无边框无黑边下滑展开与上滑露底） -->
     <style name="RearScreenMediaTheme" parent="android:Theme.NoTitleBar.Fullscreen">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowContentOverlay">@null</item>
         <item name="android:windowNoTitle">true</item>
+        <item name="android:windowFullscreen">true</item>
         <item name="android:windowIsFloating">false</item>
         <item name="android:backgroundDimEnabled">false</item>
         <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
     </style>
 </resources>

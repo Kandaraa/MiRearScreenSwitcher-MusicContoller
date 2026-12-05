@@ -22,6 +22,8 @@ import 'dart:typed_data';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'l10n/app_localizations.dart';
+import 'kandaverso_brand_text.dart';
+import 'kinetic_lyrics_settings_page.dart';
 import 'rear_media_widget.dart';
 
 void main() {
@@ -2885,6 +2887,273 @@ class _HomePageState extends State<HomePage> {
                   const SizedBox(height: 20),
                 ],
 
+                // KandaVerso Settings Card (follows Rear Media Shade toggle state)
+                IgnorePointer(
+                  ignoring: !(_notificationEnabled && _smartMediaEnabled),
+                  child: AnimatedOpacity(
+                    duration: const Duration(milliseconds: 200),
+                    opacity: (_notificationEnabled && _smartMediaEnabled)
+                        ? 1.0
+                        : 0.42,
+                    child: CustomPaint(
+                      painter: _SquircleBorderPainter(
+                        radius: _SquircleRadii.large,
+                        color: Colors.white.withValues(alpha: 0.5),
+                        strokeWidth: 1.5,
+                      ),
+                      child: ClipPath(
+                        clipper: _SquircleClipper(
+                          cornerRadius: _SquircleRadii.large,
+                        ),
+                        child: BackdropFilter(
+                          filter: ImageFilter.blur(sigmaX: 0, sigmaY: 0),
+                          child: Material(
+                            color: Colors.transparent,
+                            child: InkWell(
+                              onTap: (_notificationEnabled && _smartMediaEnabled)
+                                  ? () {
+                                      Navigator.push(
+                                        context,
+                                        MaterialPageRoute(
+                                          builder: (context) =>
+                                              const KineticLyricsSettingsPage(),
+                                        ),
+                                      );
+                                    }
+                                  : null,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 20,
+                                  vertical: 16,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.25),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          KandaVersoText(
+                                            AppLocalizations.of(
+                                              context,
+                                            ).translate('kinetic_lyrics_title'),
+                                            style: const TextStyle(
+                                              fontSize: 16.5,
+                                              fontWeight: FontWeight.w800,
+                                              color: Colors.black87,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            AppLocalizations.of(
+                                              context,
+                                            ).translate(
+                                              'kinetic_lyrics_subtitle',
+                                            ),
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              color: Colors.black54,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    const Icon(
+                                      Icons.chevron_right_rounded,
+                                      color: Colors.black54,
+                                      size: 24,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+                const SizedBox(height: 20),
+
+                // KandAI Apps — Upcoming GenAI Rear-Screen App Generator Teaser Card
+                _KandAiTeaserCard(
+                  title: AppLocalizations.of(
+                    context,
+                  ).translate('kandai_apps_title'),
+                  genAiTag: AppLocalizations.of(
+                    context,
+                  ).translate('kandai_apps_genai_tag'),
+                  comingSoonBadge: AppLocalizations.of(
+                    context,
+                  ).translate('kandai_apps_coming_soon'),
+                  subtitle: AppLocalizations.of(
+                    context,
+                  ).translate('kandai_apps_subtitle'),
+                  onTeaserTap: () {
+                    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          AppLocalizations.of(
+                            context,
+                          ).translate('kandai_apps_teaser_toast'),
+                        ),
+                        behavior: SnackBarBehavior.floating,
+                        duration: const Duration(seconds: 3),
+                      ),
+                    );
+                  },
+                ),
+
+                const SizedBox(height: 20),
+
+                // Buy me a Coupe of Champagne — Ko-fi Support Card
+                CustomPaint(
+                  painter: _SquircleBorderPainter(
+                    radius: _SquircleRadii.large,
+                    color: const Color(0xFFF3D28B).withValues(alpha: 0.78),
+                    strokeWidth: 1.5,
+                  ),
+                  child: ClipPath(
+                    clipper: _SquircleClipper(
+                      cornerRadius: _SquircleRadii.large,
+                    ),
+                    child: BackdropFilter(
+                      filter: ImageFilter.blur(sigmaX: 0, sigmaY: 0),
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          onTap: () async {
+                            try {
+                              await platform.invokeMethod('openUrl', {
+                                'url': 'https://ko-fi.com/kandara',
+                              });
+                            } catch (_) {
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(
+                                  context,
+                                ).hideCurrentSnackBar();
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      AppLocalizations.of(
+                                        context,
+                                      ).translate('open_failed'),
+                                    ),
+                                    behavior: SnackBarBehavior.floating,
+                                  ),
+                                );
+                              }
+                            }
+                          },
+                          splashColor: const Color(
+                            0xFFF6D365,
+                          ).withValues(alpha: 0.28),
+                          highlightColor: const Color(
+                            0xFFF6D365,
+                          ).withValues(alpha: 0.16),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 20,
+                              vertical: 15,
+                            ),
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [
+                                  const Color(
+                                    0xFFFFF5D6,
+                                  ).withValues(alpha: 0.42),
+                                  Colors.white.withValues(alpha: 0.26),
+                                  const Color(
+                                    0xFFFDE2B8,
+                                  ).withValues(alpha: 0.34),
+                                ],
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 38,
+                                  height: 38,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    gradient: const LinearGradient(
+                                      begin: Alignment.topLeft,
+                                      end: Alignment.bottomRight,
+                                      colors: [
+                                        Color(0xFFF6D365),
+                                        Color(0xFFFDA085),
+                                      ],
+                                    ),
+                                    borderRadius: BorderRadius.circular(12),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: const Color(
+                                          0xFFF6B756,
+                                        ).withValues(alpha: 0.35),
+                                        blurRadius: 8,
+                                        offset: const Offset(0, 2),
+                                      ),
+                                    ],
+                                  ),
+                                  child: const Text(
+                                    '🥂',
+                                    style: TextStyle(fontSize: 20),
+                                  ),
+                                ),
+                                const SizedBox(width: 14),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        AppLocalizations.of(
+                                          context,
+                                        ).translate('kofi_champagne_title'),
+                                        style: const TextStyle(
+                                          fontSize: 15.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: Colors.black87,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        AppLocalizations.of(
+                                          context,
+                                        ).translate('kofi_champagne_subtitle'),
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.black54,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                const Icon(
+                                  Icons.open_in_new_rounded,
+                                  color: Colors.black54,
+                                  size: 19,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+                const SizedBox(height: 20),
+
                 // 使用教程 - 可点击跳转到酷安帖子
                 CustomPaint(
                   painter: _SquircleBorderPainter(
@@ -5325,4 +5594,295 @@ class _AlbumArtBlurPreviewPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _AlbumArtBlurPreviewPainter oldDelegate) => false;
+}
+
+/// Luminous multi-color gradient teaser card for upcoming KandAI Apps (GenAI).
+/// Styled to match MRSS's frosted squircle cards while clearly communicating
+/// a locked / Coming Soon state.
+class _KandAiTeaserCard extends StatefulWidget {
+  final String title;
+  final String genAiTag;
+  final String comingSoonBadge;
+  final String subtitle;
+  final VoidCallback onTeaserTap;
+
+  const _KandAiTeaserCard({
+    required this.title,
+    required this.genAiTag,
+    required this.comingSoonBadge,
+    required this.subtitle,
+    required this.onTeaserTap,
+  });
+
+  @override
+  State<_KandAiTeaserCard> createState() => _KandAiTeaserCardState();
+}
+
+class _KandAiTeaserCardState extends State<_KandAiTeaserCard>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _shimmerController;
+
+  static const List<Color> _glowColors = [
+    Color(0xFFFF3CAC),
+    Color(0xFF784BA0),
+    Color(0xFF2B86C5),
+    Color(0xFF00F5D4),
+    Color(0xFFFEE440),
+    Color(0xFFFF3CAC),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _shimmerController = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 6),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bool reduced = MediaQuery.disableAnimationsOf(context);
+    if (reduced) {
+      _shimmerController.stop();
+      _shimmerController.value = 0.25;
+    } else if (!_shimmerController.isAnimating) {
+      _shimmerController.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _shimmerController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _shimmerController,
+      builder: (context, child) {
+        final double phase = _shimmerController.value;
+        return Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(_SquircleRadii.large),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFF784BA0).withValues(alpha: 0.24),
+                blurRadius: 16,
+                spreadRadius: 0.5,
+                offset: const Offset(0, 4),
+              ),
+              BoxShadow(
+                color: const Color(0xFF00F5D4).withValues(alpha: 0.14),
+                blurRadius: 12,
+                spreadRadius: -1,
+                offset: const Offset(0, -1),
+              ),
+            ],
+          ),
+          child: CustomPaint(
+            foregroundPainter: _GradientSquircleBorderPainter(
+              radius: _SquircleRadii.large,
+              strokeWidth: 2.0,
+              colors: _glowColors,
+              rotationRad: phase * math.pi * 2.0,
+            ),
+            child: ClipPath(
+              clipper: _SquircleClipper(cornerRadius: _SquircleRadii.large),
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  onTap: widget.onTeaserTap,
+                  splashColor: const Color(0xFF784BA0).withValues(alpha: 0.14),
+                  highlightColor: Colors.white.withValues(alpha: 0.12),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 16,
+                    ),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment(-1.0 + phase * 0.6, -1.0),
+                        end: Alignment(1.0, 1.0 - phase * 0.4),
+                        colors: [
+                          const Color(0xFFFF3CAC).withValues(alpha: 0.16),
+                          Colors.white.withValues(alpha: 0.30),
+                          const Color(0xFF2B86C5).withValues(alpha: 0.16),
+                          const Color(0xFF00F5D4).withValues(alpha: 0.14),
+                        ],
+                      ),
+                    ),
+                    child: child,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+      child: Opacity(
+        opacity: 0.78,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 38,
+              height: 38,
+              margin: const EdgeInsets.only(top: 2),
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    Color(0xFFFF3CAC),
+                    Color(0xFF784BA0),
+                    Color(0xFF00D2FF),
+                  ],
+                ),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Icon(
+                Icons.auto_awesome_rounded,
+                color: Colors.white,
+                size: 20,
+              ),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      ShaderMask(
+                        blendMode: BlendMode.srcIn,
+                        shaderCallback: (bounds) => const LinearGradient(
+                          colors: [
+                            Color(0xFFD926A9),
+                            Color(0xFF6366F1),
+                            Color(0xFF0EA5E9),
+                          ],
+                        ).createShader(bounds),
+                        child: Text(
+                          widget.title,
+                          style: const TextStyle(
+                            fontSize: 16.5,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
+                            colors: [Color(0xFF6366F1), Color(0xFFEC4899)],
+                          ),
+                          borderRadius: BorderRadius.circular(7),
+                        ),
+                        child: Text(
+                          widget.genAiTag,
+                          style: const TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white,
+                            letterSpacing: 0.4,
+                          ),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF14161F).withValues(alpha: 0.72),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.45),
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.lock_outline_rounded,
+                              size: 10,
+                              color: Colors.white,
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              widget.comingSoonBadge,
+                              style: const TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    widget.subtitle,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      height: 1.32,
+                      color: Colors.black54,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _GradientSquircleBorderPainter extends CustomPainter {
+  final double radius;
+  final double strokeWidth;
+  final List<Color> colors;
+  final double rotationRad;
+
+  const _GradientSquircleBorderPainter({
+    required this.radius,
+    required this.strokeWidth,
+    required this.colors,
+    required this.rotationRad,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Rect rect = Offset.zero & size;
+    final Path path = _SquircleClipper(cornerRadius: radius).getClip(size);
+    final Paint paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..shader = SweepGradient(
+        colors: colors,
+        transform: GradientRotation(rotationRad),
+      ).createShader(rect);
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _GradientSquircleBorderPainter oldDelegate) {
+    return oldDelegate.rotationRad != rotationRad ||
+        oldDelegate.radius != radius ||
+        oldDelegate.strokeWidth != strokeWidth;
+  }
 }
