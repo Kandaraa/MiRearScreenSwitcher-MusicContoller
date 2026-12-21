@@ -145,6 +145,21 @@ class _KineticLyricsSettingsPageState extends State<KineticLyricsSettingsPage>
       ],
       shadowColor: Color(0xFFF472B6),
     ),
+    _MoodOption(
+      id: 'KINETIC_POSTER',
+      labelKey: 'kv_mood_poster_label',
+      labelFallback: 'Kinetic Poster',
+      descKey: 'kv_mood_poster_desc',
+      descFallback:
+          '2.5D spring camera slams, 90° whip turns & high-voltage multi-color gradient ribbons.',
+      glowColors: [
+        Color(0xFFFF5500),
+        Color(0xFFFF2E93),
+        Color(0xFF7C3AED),
+        Color(0xFF00F5D4),
+      ],
+      shadowColor: Color(0xFFFF5500),
+    ),
   ];
 
   static const List<Map<String, String>> _glowOptions = [

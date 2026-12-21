@@ -45,6 +45,8 @@ public class LyricsPreferencesAndStorageTest {
     public void testPreferencesEnumParsingAndClamping() {
         assertEquals(LyricsMoodClassifier.MoodPreference.NEON_IMPACT,
                 LyricsPreferences.parseMoodPreference(" neon_impact "));
+        assertEquals(LyricsMoodClassifier.MoodPreference.KINETIC_POSTER,
+                LyricsPreferences.parseMoodPreference("kinetic_poster"));
         assertEquals(LyricsMoodClassifier.MoodPreference.AUTO,
                 LyricsPreferences.parseMoodPreference("unknown_mood"));
         assertEquals(LyricsMoodClassifier.MoodPreference.AUTO,
@@ -349,6 +351,42 @@ public class LyricsPreferencesAndStorageTest {
         analyzer.release();
 
         assertNull("Concurrent FFT capture + pause must never throw", failure.get());
+    }
+
+    // =========================================================================
+    // 5. KineticPosterRenderer: Mood Mapping, Hero Word Picking & Script Safety
+    // =========================================================================
+
+    @Test
+    public void testKineticPosterMoodMappingAndHeroWordClassifier() {
+        LyricsMoodClassifier classifier = new LyricsMoodClassifier();
+        classifier.setPreference(LyricsMoodClassifier.MoodPreference.KINETIC_POSTER);
+        assertEquals(KineticMood.KINETIC_POSTER, classifier.getCurrentMood());
+        assertEquals(KineticMood.KINETIC_POSTER, classifier.classifyInitial(null, null));
+
+        // Latin tokens uppercase cleanly; RTL Arabic & CJK remain untouched
+        assertEquals("INCOGNITO", KineticPosterRenderer.formatPosterToken("incognito", false, false));
+        assertEquals("مرحبا", KineticPosterRenderer.formatPosterToken("مرحبا", true, false));
+        assertEquals("夜空", KineticPosterRenderer.formatPosterToken("夜空", false, true));
+
+        // Connector detection & hero word selection prefers longest punch word over connectors
+        assertTrue(KineticPosterRenderer.isConnectorToken("the"));
+        assertFalse(KineticPosterRenderer.isConnectorToken("INCOGNITO"));
+
+        KineticPosterRenderer.PosterWord[] words = new KineticPosterRenderer.PosterWord[4];
+        String[] raw = {"in", "the", "INCOGNITO", "hat"};
+        for (int i = 0; i < raw.length; i++) {
+            words[i] = new KineticPosterRenderer.PosterWord();
+            words[i].displayText = KineticPosterRenderer.formatPosterToken(raw[i], false, false);
+            words[i].isConnector = KineticPosterRenderer.isConnectorToken(raw[i]);
+        }
+        assertEquals(2, KineticPosterRenderer.pickHeroWordIndex(words, words.length));
+
+        // Scene selection covers all 5 scenes cleanly and never returns out-of-range
+        for (int line = 0; line < 10; line++) {
+            int s = KineticPosterRenderer.selectSceneStyle(line, line % 3 == 0);
+            assertTrue(s >= 0 && s < KineticPosterRenderer.SCENE_COUNT);
+        }
     }
 
     // =========================================================================

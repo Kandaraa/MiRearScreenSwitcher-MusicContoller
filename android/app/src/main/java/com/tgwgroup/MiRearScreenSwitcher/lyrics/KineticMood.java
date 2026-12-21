@@ -7,5 +7,6 @@ public enum KineticMood {
     NEON_IMPACT,
     EDITORIAL_STAGGER,
     CYBER_PULSE,
-    VELVET_DRIFT
+    VELVET_DRIFT,
+    KINETIC_POSTER
 }

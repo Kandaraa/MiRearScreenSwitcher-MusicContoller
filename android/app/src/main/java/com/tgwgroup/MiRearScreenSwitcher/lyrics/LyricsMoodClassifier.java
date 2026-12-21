@@ -16,7 +16,8 @@ public final class LyricsMoodClassifier {
         NEON_IMPACT,
         EDITORIAL_STAGGER,
         CYBER_PULSE,
-        VELVET_DRIFT
+        VELVET_DRIFT,
+        KINETIC_POSTER
     }
 
     private MoodPreference preference = MoodPreference.AUTO;
@@ -255,6 +256,8 @@ public final class LyricsMoodClassifier {
                 return KineticMood.CYBER_PULSE;
             case VELVET_DRIFT:
                 return KineticMood.VELVET_DRIFT;
+            case KINETIC_POSTER:
+                return KineticMood.KINETIC_POSTER;
             default:
                 return null;
         }

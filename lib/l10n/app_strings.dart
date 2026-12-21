@@ -150,6 +150,9 @@ class AppStrings {
       'kv_mood_velvet_label': 'Velvet Drift',
       'kv_mood_velvet_desc':
           'Soft floating light sans typography for mellow & acoustic tracks.',
+      'kv_mood_poster_label': 'Kinetic Poster',
+      'kv_mood_poster_desc':
+          '2.5D spring camera slams, 90° whip turns & high-voltage multi-color gradient ribbons.',
       'kv_glow_title': 'Ambient Edge Glow',
       'kv_glow_off': 'Off',
       'kv_glow_subtle': 'Subtle',
@@ -438,6 +441,8 @@ class AppStrings {
       'kv_mood_cyber_desc': '利落逐词扫光填充并联动高频细节指示条。',
       'kv_mood_velvet_label': '丝绒漂浮',
       'kv_mood_velvet_desc': '轻盈细体缓缓浮动，适合舒缓与原声曲目。',
+      'kv_mood_poster_label': '动态海报',
+      'kv_mood_poster_desc': '2.5D 弹簧镜头冲击、90° 甩镜翻转与高能多彩渐变色带。',
       'kv_glow_title': '屏幕边缘氛围光',
       'kv_glow_off': '关闭',
       'kv_glow_subtle': '柔和',
@@ -712,6 +717,8 @@ class AppStrings {
       'kv_mood_cyber_desc': '俐落逐詞掃光填充並聯動高頻細節指示條。',
       'kv_mood_velvet_label': '絲絨漂浮',
       'kv_mood_velvet_desc': '輕盈細體緩緩浮動，適合舒緩與原聲曲目。',
+      'kv_mood_poster_label': '動態海報',
+      'kv_mood_poster_desc': '2.5D 彈簧鏡頭衝擊、90° 甩鏡翻轉與高能多彩漸層色帶。',
       'kv_glow_title': '螢幕邊緣氛圍光',
       'kv_glow_off': '關閉',
       'kv_glow_subtle': '柔和',
@@ -914,6 +921,9 @@ class AppStrings {
       'kv_guide_step_7_title': '7. Touchez × en haut à droite pour quitter',
       'kv_guide_step_7_desc':
           'Touchez la croix × minimaliste en haut à droite pour revenir aux contrôles média.',
+      'kv_mood_poster_label': 'Kinetic Poster',
+      'kv_mood_poster_desc':
+          'Caméra 2.5D dynamique, rotations 90° et rubans dégradés haute énergie.',
     },
     'de': {
       'app_name': 'Mi Rear Screen Switcher',
@@ -979,6 +989,9 @@ class AppStrings {
       'kv_guide_step_7_title': '7. Oben rechts auf × zum Beenden',
       'kv_guide_step_7_desc':
           'Tippe auf das dezente × oben rechts, um zur Mediensteuerung zurückzukehren.',
+      'kv_mood_poster_label': 'Kinetic Poster',
+      'kv_mood_poster_desc':
+          '2.5D-Federkamera-Slams, 90°-Drehungen & energiegeladene Farbverlaufsbänder.',
     },
     'es': {
       'app_name': 'Mi Rear Screen Switcher',
@@ -1044,6 +1057,9 @@ class AppStrings {
       'kv_guide_step_7_title': '7. Toca × arriba a la derecha para salir',
       'kv_guide_step_7_desc':
           'Toca la × minimalista en la esquina superior derecha para volver a los controles multimedia.',
+      'kv_mood_poster_label': 'Kinetic Poster',
+      'kv_mood_poster_desc':
+          'Cámara 2.5D dinámica, giros de 90° y cintas degradadas de alta energía.',
     },
     'ja': {
       'app_name': 'Mi Rear Screen Switcher',
@@ -1108,6 +1124,8 @@ class AppStrings {
       'kv_guide_step_7_short': '終了',
       'kv_guide_step_7_title': '7. 右上の × をタップして終了',
       'kv_guide_step_7_desc': '右上のシンプルな × をタップすると、背面メディアコントロールに戻ります。',
+      'kv_mood_poster_label': 'キネティックポスター',
+      'kv_mood_poster_desc': '2.5D スプリングカメラ、90° 回転＆鮮やかなグラデーションリボン。',
     },
     'ko': {
       'app_name': 'Mi Rear Screen Switcher',
@@ -1172,6 +1190,8 @@ class AppStrings {
       'kv_guide_step_7_short': '종료',
       'kv_guide_step_7_title': '7. 오른쪽 상단 × 탭하여 종료',
       'kv_guide_step_7_desc': '오른쪽 상단의 미니멀한 ×를 탭하면 후면 미디어 컨트롤로 돌아갑니다.',
+      'kv_mood_poster_label': '키네틱 포스터',
+      'kv_mood_poster_desc': '2.5D 스프링 카메라, 90° 회전 및 역동적인 멀티 컬러 그라데이션 리본.',
     },
   };
 

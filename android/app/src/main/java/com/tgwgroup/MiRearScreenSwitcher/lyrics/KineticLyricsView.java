@@ -129,6 +129,7 @@ public final class KineticLyricsView extends View {
     private final Typeface editorialSerifTypeface;
     private final Typeface italicTypeface;
     private final Typeface lightSansTypeface;
+    private final KineticPosterRenderer posterRenderer;
 
     // Pre-allocated width measurers
     private final KineticLyricsLayoutEngine.TextWidthMeasurer activeMeasurer = activeWordPaint::measureText;
@@ -290,7 +291,8 @@ public final class KineticLyricsView extends View {
             boolean stillDecaying = frameSnapshot.overall > PAUSED_IDLE_ENERGY_EPSILON
                     || frameSnapshot.beatImpulse > PAUSED_IDLE_ENERGY_EPSILON
                     || frameState.lineTransition < 0.999f
-                    || Math.abs(targetVolumeLevel - displayedVolumeLevel) > 0.002f;
+                    || Math.abs(targetVolumeLevel - displayedVolumeLevel) > 0.002f
+                    || (activeMood == KineticMood.KINETIC_POSTER && posterRenderer.isAnimating(nowMs));
 
             if (isPlaying || isLoading || stillDecaying || pillAnimating || flashAnimating) {
                 postNextChoreographerFrame();
@@ -311,6 +313,8 @@ public final class KineticLyricsView extends View {
         editorialSerifTypeface = Typeface.create(Typeface.SERIF, Typeface.BOLD);
         italicTypeface = Typeface.create("sans-serif", Typeface.ITALIC);
         lightSansTypeface = Typeface.create("sans-serif-light", Typeface.NORMAL);
+        posterRenderer = new KineticPosterRenderer(
+                density, scaledDensity, condensedBoldTypeface, boldSansTypeface, italicTypeface);
 
         setClickable(true);
         initPaints();
@@ -463,6 +467,7 @@ public final class KineticLyricsView extends View {
         this.cachedFooterWidth = -1;
         this.cachedEllipsizedFooterText = "";
         layoutEngine.resetTiming();
+        posterRenderer.reset();
         invalidateCachedLayouts();
 
         if (offset != null && offset.isAutoDetected) {
@@ -559,6 +564,7 @@ public final class KineticLyricsView extends View {
         moodClassifier.setPreference(preference);
         activeMood = moodClassifier.getCurrentMood();
         applyMoodTypography(activeMood);
+        posterRenderer.reset();
         invalidateCachedLayouts();
         invalidate();
     }
@@ -990,6 +996,10 @@ public final class KineticLyricsView extends View {
         // Advance perimeter gradient rotation smoothly
         float degPerSec = 14f + frameSnapshot.overall * 36f + frameSnapshot.beatImpulse * 28f;
         glowRotationDeg = (glowRotationDeg + degPerSec * (dtMs / 1000f)) % 360f;
+
+        if (activeMood == KineticMood.KINETIC_POSTER) {
+            posterRenderer.stepSpringCamera(dtMs, frameState, frameSnapshot, nowMs);
+        }
 
         // Smoothly interpolate bottom camera ring toward live phone media volume
         float volDiff = targetVolumeLevel - displayedVolumeLevel;
@@ -1520,6 +1530,13 @@ public final class KineticLyricsView extends View {
             return;
         }
 
+        if (activeMood == KineticMood.KINETIC_POSTER) {
+            posterRenderer.draw(
+                    canvas, lyrics, frameState, frameSnapshot, palette,
+                    safeLeft, safeTop, safeRight, safeBottom, monotonicNowMs());
+            return;
+        }
+
         float transition = frameState.lineTransition;
         float rowHeight = activeWordPaint.getFontSpacing() * 1.08f;
         int activeRows = Math.max(1, activeLayout.activeRowCount);
@@ -1906,6 +1923,7 @@ public final class KineticLyricsView extends View {
     private void applyMoodTypography(KineticMood mood) {
         switch (mood) {
             case NEON_IMPACT:
+            case KINETIC_POSTER:
                 activeWordPaint.setTypeface(condensedBoldTypeface);
                 activeWordPaint.setTextSize(sp(25f));
                 bgVocalPaint.setTypeface(italicTypeface);
